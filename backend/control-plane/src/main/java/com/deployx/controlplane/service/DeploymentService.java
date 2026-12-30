@@ -1,0 +1,71 @@
+package com.deployx.controlplane.service;
+
+import com.deployx.controlplane.dto.BuildJobMessage;
+import com.deployx.controlplane.dto.CreateDeploymentRequest;
+import com.deployx.controlplane.dto.DeploymentResponse;
+import com.deployx.controlplane.entity.Deployment;
+import com.deployx.controlplane.entity.Project;
+import com.deployx.controlplane.exception.ResourceNotFoundException;
+import com.deployx.controlplane.repository.DeploymentRepository;
+import com.deployx.controlplane.repository.ProjectRepository;
+import java.util.Locale;
+import java.util.UUID;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+@Service
+public class DeploymentService {
+
+    private static final String STATUS_QUEUED = "QUEUED";
+
+    private final ProjectRepository projectRepository;
+    private final DeploymentRepository deploymentRepository;
+    private final BuildJobPublisher buildJobPublisher;
+
+    public DeploymentService(
+            ProjectRepository projectRepository,
+            DeploymentRepository deploymentRepository,
+            BuildJobPublisher buildJobPublisher) {
+        this.projectRepository = projectRepository;
+        this.deploymentRepository = deploymentRepository;
+        this.buildJobPublisher = buildJobPublisher;
+    }
+
+    @Transactional
+    public DeploymentResponse createDeployment(CreateDeploymentRequest request) {
+        Project project = projectRepository.findById(request.projectId())
+                .orElseThrow(() -> new ResourceNotFoundException(
+                        "Project not found: " + request.projectId()));
+
+        UUID deploymentId = UUID.randomUUID();
+        String imageTag = buildImageTag(project.getName(), deploymentId);
+
+        Deployment deployment = new Deployment(deploymentId, project, STATUS_QUEUED, imageTag);
+        Deployment saved = deploymentRepository.saveAndFlush(deployment);
+
+        BuildJobMessage jobMessage = new BuildJobMessage(
+                saved.getId().toString(),
+                project.getId().toString(),
+                project.getName(),
+                project.getRepoUrl(),
+                project.getBranch(),
+                project.getContainerPort(),
+                saved.getImageTag()
+        );
+        buildJobPublisher.publish(jobMessage);
+
+        return DeploymentResponse.from(saved);
+    }
+
+    static String buildImageTag(String projectName, UUID deploymentId) {
+        String sanitized = projectName
+                .toLowerCase(Locale.ROOT)
+                .replaceAll("[^a-z0-9._-]+", "-")
+                .replaceAll("^[-._]+|[-._]+$", "");
+        if (sanitized.isEmpty()) {
+            sanitized = "app";
+        }
+        String shortId = deploymentId.toString().substring(0, 8);
+        return "deployx/" + sanitized + ":" + shortId;
+    }
+}
