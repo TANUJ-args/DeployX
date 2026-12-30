@@ -41,13 +41,13 @@ class CaddyAdminClientTest {
     }
 
     @Test
-    void upsertRouteCreatesRouteWhenPatchReturnsNotFound() {
+    void upsertRouteInsertsRouteAtIndexZeroAheadOfCatchAllWhenPatchReturnsNotFound() {
         server.expect(requestTo("http://localhost:2019/id/deployx-project-1"))
                 .andExpect(method(HttpMethod.PATCH))
                 .andRespond(withStatus(HttpStatus.NOT_FOUND));
 
-        server.expect(requestTo("http://localhost:2019/config/apps/http/servers/srv0/routes"))
-                .andExpect(method(HttpMethod.POST))
+        server.expect(requestTo("http://localhost:2019/config/apps/http/servers/srv0/routes/0"))
+                .andExpect(method(HttpMethod.PUT))
                 .andExpect(content().contentType(MediaType.APPLICATION_JSON))
                 .andRespond(withSuccess());
 
@@ -61,8 +61,8 @@ class CaddyAdminClientTest {
                 .andExpect(method(HttpMethod.PATCH))
                 .andRespond(withStatus(HttpStatus.NOT_FOUND));
 
-        server.expect(requestTo("http://localhost:2019/config/apps/http/servers/srv0/routes"))
-                .andExpect(method(HttpMethod.POST))
+        server.expect(requestTo("http://localhost:2019/config/apps/http/servers/srv0/routes/0"))
+                .andExpect(method(HttpMethod.PUT))
                 .andRespond(withStatus(HttpStatus.NOT_FOUND));
 
         server.expect(requestTo("http://localhost:2019/config/apps/http/servers/srv0"))

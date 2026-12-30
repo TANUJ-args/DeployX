@@ -9,6 +9,7 @@ from pika.exceptions import AMQPConnectionError, ChannelClosedByBroker, Connecti
 
 from builder import BuildJob, build_and_deploy
 from config import Config
+from control_plane import report_status
 from job_logs import JobLogs
 
 logger = logging.getLogger(__name__)
@@ -25,12 +26,22 @@ def _process_job(connection, channel, delivery_tag, body, config):
     except (ValueError, RecursionError) as exc:
         logger.warning("Rejected malformed build job (delivery %s): %s", delivery_tag, exc)
     else:
+        failure_message = None
         with JobLogs(config.control_plane_url, job.deployment_id, config.internal_service_token) as logs:
             logs.write(f"Starting deployment {job.deployment_id} for {job.project_name}")
             try:
                 build_and_deploy(job, config, logs)
             except Exception as exc:
+                failure_message = logs.redact_text(str(exc))
                 logs.write(f"Deployment {job.deployment_id} for {job.project_name} failed: {exc}")
+        if failure_message is not None:
+            report_status(
+                config.control_plane_url,
+                job.deployment_id,
+                config.internal_service_token,
+                "FAILED",
+                error_message=failure_message,
+            )
 
     try:
         connection.add_callback_threadsafe(partial(_acknowledge, channel, delivery_tag))

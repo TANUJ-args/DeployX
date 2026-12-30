@@ -17,6 +17,7 @@ from docker.errors import DockerException, NotFound
 
 from caddy import RouteUpdateUncertain, route_payload, update_route
 from config import Config
+from control_plane import report_status
 from job_logs import JobLogs
 from manifest import Settings, resolve_settings
 
@@ -179,13 +180,14 @@ def _deploy(client, job: BuildJob, settings: Settings, config: Config, logs: Job
     name = f"deployx-{job.project_name}"
     hostname = settings.hostname
     previous = _previous_containers(client, name, job.project_id)
-    if hostname and not config.caddy_admin_url:
-        raise ValueError("CADDY_ADMIN_URL is required for a routed deployment")
+    if hostname and not config.control_plane_url and not config.caddy_admin_url:
+        raise ValueError("CADDY_ADMIN_URL or CONTROL_PLANE_URL is required for a routed deployment")
     if not hostname and any(container.labels.get(HOSTNAME_LABEL) for container in previous):
         raise ValueError("An existing routed project requires hostname or routing.subdomain")
 
     labels = {PROJECT_LABEL: job.project_id, DEPLOYMENT_LABEL: job.deployment_id}
     logs.write("Building Docker image")
+    report_status(config.control_plane_url, job.deployment_id, config.internal_service_token, "BUILDING")
     image = _build(client, settings, job.image_tag, labels, logs)
     port_key = f"{settings.port}/tcp"
     if hostname:
@@ -198,6 +200,7 @@ def _deploy(client, job: BuildJob, settings: Settings, config: Config, logs: Job
     keep_candidate = False
     try:
         logs.write(f"Starting candidate container {candidate.name}")
+        report_status(config.control_plane_url, job.deployment_id, config.internal_service_token, "DEPLOYING")
         candidate.start()
         candidate.reload()
         bindings = candidate.attrs["NetworkSettings"]["Ports"].get(port_key)
@@ -205,6 +208,7 @@ def _deploy(client, job: BuildJob, settings: Settings, config: Config, logs: Job
             raise RuntimeError("Docker assigned no host port")
         port = int(bindings[0]["HostPort"])
         health_url = f"http://{config.healthcheck_host}:{port}{settings.health_path}"
+        report_status(config.control_plane_url, job.deployment_id, config.internal_service_token, "HEALTH_CHECKING")
         if config.startup_log_seconds:
             tail = threading.Thread(target=_tail_startup, args=(candidate, config.startup_log_seconds, logs), daemon=True)
             tail.start()
@@ -216,7 +220,24 @@ def _deploy(client, job: BuildJob, settings: Settings, config: Config, logs: Job
         else:
             _health_check(candidate, health_url, settings.health_status, logs)
 
-        if hostname:
+        if config.control_plane_url:
+            # Java is the single Caddy writer when CONTROL_PLANE_URL is configured.
+            logs.write(f"Reporting LIVE status on port {port} to control plane")
+            logs.flush()
+            try:
+                report_status(
+                    config.control_plane_url,
+                    job.deployment_id,
+                    config.internal_service_token,
+                    "LIVE",
+                    assigned_port=port,
+                    image_digest=image,
+                    strict=True,
+                )
+            except RouteUpdateUncertain:
+                keep_candidate = True
+                raise
+        elif hostname:
             logs.write(f"Updating Caddy route for {hostname}")
             try:
                 update_route(config.caddy_admin_url, config.caddy_server,
@@ -242,6 +263,7 @@ def build_and_deploy(job: BuildJob, config: Config, logs: JobLogs) -> None:
     temp_dir.mkdir(parents=True)
     try:
         logs.write("Cloning repository")
+        report_status(config.control_plane_url, job.deployment_id, config.internal_service_token, "CLONING")
         _clone(job, temp_dir, logs)
         settings = resolve_settings(temp_dir, job.settings, config.routing_domain)
         logs.redact(settings.secret_values)

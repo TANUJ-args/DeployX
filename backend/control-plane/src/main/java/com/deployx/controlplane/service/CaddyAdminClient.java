@@ -48,8 +48,9 @@ public class CaddyAdminClient {
         }
 
         try {
-            restClient.post()
-                    .uri("/config/apps/http/servers/{serverName}/routes", serverName)
+            // Insert ahead of the default :80 catch-all route in Caddy (PUT on an array index inserts).
+            restClient.put()
+                    .uri("/config/apps/http/servers/{serverName}/routes/0", serverName)
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(route)
                     .retrieve()
