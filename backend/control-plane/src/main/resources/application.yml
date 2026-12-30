@@ -35,6 +35,17 @@ management:
 deployx:
   app:
     name: DeployX
-    version: 0.1.0
+    version: 0.2.0
   rabbitmq:
     build-jobs-queue: deployx.build.jobs
+  routing:
+    caddy-admin-url: ${CADDY_ADMIN_URL:http://localhost:2019}
+    base-domain: ${DEPLOYX_BASE_DOMAIN:localhost}
+    target-host: ${CADDY_UPSTREAM_HOST:host.docker.internal}
+    public-scheme: ${DEPLOYX_PUBLIC_SCHEME:http}
+    route-server-name: ${CADDY_HTTP_SERVER:srv0}
+  security:
+    internal-service-token: ${INTERNAL_SERVICE_TOKEN:}
+  logs:
+    replay-limit: ${DEPLOYX_LOG_REPLAY_LIMIT:500}
+    sse-timeout-ms: ${DEPLOYX_SSE_TIMEOUT_MS:1800000}

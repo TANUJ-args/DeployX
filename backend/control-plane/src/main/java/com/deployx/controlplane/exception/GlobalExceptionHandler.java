@@ -15,6 +15,7 @@ import org.springframework.validation.FieldError;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.context.request.async.AsyncRequestTimeoutException;
 
 @RestControllerAdvice
 public class GlobalExceptionHandler {
@@ -24,6 +25,22 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(ResourceNotFoundException.class)
     public ResponseEntity<ApiErrorResponse> handleNotFound(ResourceNotFoundException ex) {
         return build(HttpStatus.NOT_FOUND, ex.getMessage(), null);
+    }
+
+    @ExceptionHandler(UnauthorizedRequestException.class)
+    public ResponseEntity<ApiErrorResponse> handleUnauthorized(UnauthorizedRequestException ex) {
+        return build(HttpStatus.UNAUTHORIZED, ex.getMessage(), null);
+    }
+
+    @ExceptionHandler(InvalidDeployxConfigException.class)
+    public ResponseEntity<ApiErrorResponse> handleInvalidDeployxConfig(InvalidDeployxConfigException ex) {
+        return build(HttpStatus.BAD_REQUEST, ex.getMessage(), null);
+    }
+
+    @ExceptionHandler(CaddyIntegrationException.class)
+    public ResponseEntity<ApiErrorResponse> handleCaddyError(CaddyIntegrationException ex) {
+        log.error("Caddy Admin API error", ex);
+        return build(HttpStatus.BAD_GATEWAY, ex.getMessage(), null);
     }
 
     @ExceptionHandler({DuplicateResourceException.class, DataIntegrityViolationException.class})
@@ -52,6 +69,12 @@ public class GlobalExceptionHandler {
     public ResponseEntity<ApiErrorResponse> handleBrokerError(AmqpException ex) {
         log.error("Failed to publish deployment job to RabbitMQ", ex);
         return build(HttpStatus.SERVICE_UNAVAILABLE, "Message broker is unavailable", null);
+    }
+
+    @ExceptionHandler(AsyncRequestTimeoutException.class)
+    public ResponseEntity<Void> handleAsyncTimeout(AsyncRequestTimeoutException ex) {
+        log.debug("SSE request timed out");
+        return ResponseEntity.noContent().build();
     }
 
     @ExceptionHandler(Exception.class)
