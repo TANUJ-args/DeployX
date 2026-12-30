@@ -37,9 +37,9 @@ python3 -m venv .venv
 | `RABBITMQ_VHOST` | `/` |
 | `QUEUE_NAME` | `deployx.build.jobs` |
 | `WORK_DIR` | The OS temp directory plus `deployx` (usually `/tmp/deployx` on Linux) |
-| `CONTROL_PLANE_URL` | Empty. Set to the Control Plane base URL, for example `http://localhost:8080`, to send logs. |
+| `CONTROL_PLANE_URL` | Empty. Set to the Control Plane base URL, for example `http://localhost:8080`, to send live logs, status callbacks (`PATCH /internal/deployments/{deploymentId}/status`), and delegate Caddy route writes to the Control Plane (single Caddy writer). |
 | `INTERNAL_SERVICE_TOKEN` | Empty. Match the Control Plane's value when it requires a token. |
-| `CADDY_ADMIN_URL` | Empty. Required for routed jobs. For local Compose, use `http://localhost:2019`. |
+| `CADDY_ADMIN_URL` | Empty. Used only in standalone worker mode when `CONTROL_PLANE_URL` is unset. For local Compose, use `http://localhost:2019`. |
 | `CADDY_HTTP_SERVER` | `srv0`. This HTTP server must already have a routes array. |
 | `CADDY_UPSTREAM_HOST` | `host.docker.internal`. Must resolve from Caddy to the Docker host's published ports. On Linux, configure the Caddy container's host-gateway alias or set a reachable host address. |
 | `DEPLOYX_BASE_DOMAIN` | `localhost`. Set to the Control Plane's routing base domain. |
@@ -83,6 +83,8 @@ A Phase 1 job can still use the same seven JSON fields and a root Dockerfile. It
 ## Live logs and routing
 
 The worker mirrors output to stdout and sends up to 25 lines per HTTP request to `POST /api/v1/deployments/{id}/logs`. The body has `lines` entries with `sequence`, `timestamp`, and `line`, plus a `done` flag. The worker finishes with an empty batch and `done: true`. It sends `X-Internal-Token` when configured. If delivery fails or the live queue fills, stdout retains the output.
+
+When `CONTROL_PLANE_URL` is set, the worker reports lifecycle transitions (`CLONING`, `BUILDING`, `DEPLOYING`, `HEALTH_CHECKING`, `LIVE` with `assignedPort` and `imageDigest`, and `FAILED` with redacted `errorMessage`) to `PATCH /internal/deployments/{deploymentId}/status` and **never writes to Caddy directly**—the Control Plane is the single Caddy writer. Queued logs are flushed before `LIVE` is reported, and `FAILED` is sent after the final log batch finishes. When `CONTROL_PLANE_URL` is unset (standalone mode), the worker writes Caddy routes directly using `CADDY_ADMIN_URL`.
 
 Run one deployment worker per Docker host. Use Docker-compatible project names with ASCII letters, digits, dots, underscores, or hyphens. The worker preserves the previous container on a failed health check or rejected route update. If the outcome of a Caddy write is uncertain, it retains both containers. A successful later rollout can remove superseded containers by project label. Keep supplying the routing hostname or subdomain on redeployments of routed projects.
 

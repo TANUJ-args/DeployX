@@ -1,0 +1,70 @@
+import logging
+
+import requests
+
+from caddy import RouteUpdateUncertain
+
+logger = logging.getLogger(__name__)
+
+
+def report_status(
+    base_url: str,
+    deployment_id: str,
+    token: str,
+    status: str,
+    *,
+    assigned_port: int | None = None,
+    image_digest: str | None = None,
+    error_message: str | None = None,
+    strict: bool = False,
+) -> None:
+    if not base_url:
+        return
+
+    url = f"{base_url.rstrip('/')}/internal/deployments/{deployment_id}/status"
+    cleaned_token = token.strip() if token else ""
+    headers = {"X-Internal-Token": cleaned_token} if cleaned_token else {}
+    payload: dict[str, object] = {"status": status}
+    if assigned_port is not None:
+        payload["assignedPort"] = assigned_port
+    if image_digest is not None:
+        payload["imageDigest"] = image_digest
+    if error_message is not None:
+        payload["errorMessage"] = error_message
+
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            with session.patch(
+                url,
+                json=payload,
+                headers=headers,
+                timeout=(2, 10),
+                allow_redirects=False,
+            ) as response:
+                if 200 <= response.status_code < 300:
+                    return
+                reason = f"HTTP {response.status_code}"
+                if strict:
+                    if response.status_code < 500:
+                        raise RuntimeError(
+                            f"Control Plane rejected {status} status update ({reason})"
+                        )
+                    raise RouteUpdateUncertain(
+                        f"Control Plane returned {reason} while activating {status}. "
+                        "Both containers were retained."
+                    )
+    except requests.RequestException as exc:
+        reason = type(exc).__name__
+        if strict:
+            raise RouteUpdateUncertain(
+                f"Control Plane {status} callback could not be confirmed ({reason}). "
+                "Both containers were retained."
+            ) from None
+
+    logger.warning(
+        "Deployment status callback (%s -> %s) failed (%s).",
+        deployment_id,
+        status,
+        reason,
+    )

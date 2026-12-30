@@ -12,7 +12,9 @@ from docker.errors import NotFound
 from builder import BuildJob, _deploy
 from caddy import RouteUpdateUncertain, route_payload, update_route
 from config import Config
+from control_plane import report_status
 from job_logs import BATCH_SIZE, JobLogs
+from main import _process_job
 from manifest import Settings, resolve_settings
 
 
@@ -215,6 +217,8 @@ class JobLogsTests(unittest.TestCase):
             self.assertTrue(all(0 < len(batch) <= BATCH_SIZE for batch in batches))
             self.assertEqual([item["sequence"] for batch in batches for item in batch], list(range(1, BATCH_SIZE + 3)))
             self.assertEqual(post.call_args.args[0], "http://localhost:8080/api/v1/deployments/job-id/logs")
+            self.assertEqual(post.call_args.kwargs["headers"], {"X-Internal-Token": "worker-token"})
+            self.assertTrue(all(set(item) == {"sequence", "timestamp", "line"} for batch in batches for item in batch))
             self.assertNotIn("worker-token", stdout.getvalue())
             self.assertIn("[redacted]", batches[0][0]["line"])
 
@@ -224,3 +228,177 @@ class JobLogsTests(unittest.TestCase):
                 logs.write("endpoint failure remains visible")
             post.assert_called_once()
             self.assertIn("endpoint failure remains visible", stdout.getvalue())
+
+    def test_flush_delivers_queued_lines_before_returning(self):
+        with patch("job_logs.requests.Session") as factory, redirect_stdout(io.StringIO()):
+            post = factory.return_value.__enter__.return_value.post
+            post.return_value.__enter__.return_value.status_code = 202
+            with JobLogs("http://localhost:8080", "job-id", " token-with-spaces ") as logs:
+                logs.write("ready for live callback")
+                logs.flush(timeout=2)
+                self.assertEqual(len(post.call_args_list), 1)
+                self.assertEqual(post.call_args.kwargs["json"]["done"], False)
+                self.assertEqual(post.call_args.kwargs["json"]["lines"][0]["line"], "ready for live callback")
+                self.assertEqual(post.call_args.kwargs["headers"], {"X-Internal-Token": "token-with-spaces"})
+            self.assertEqual(post.call_args_list[-1].kwargs["json"], {"lines": [], "done": True})
+
+
+class ControlPlaneAlignmentTests(unittest.TestCase):
+    def setUp(self):
+        self.job = BuildJob.from_message(json.dumps({
+            "deploymentId": "550e8400-e29b-41d4-a716-446655440000",
+            "projectId": "111e8400-e29b-41d4-a716-446655440000",
+            "projectName": "web", "repoUrl": "https://example.test/web", "branch": "main", "imageTag": "deployx/web:test",
+        }).encode())
+        self.settings = Settings(Path("."), "Dockerfile", 8080, {}, "/ready", 200, "web.example.test")
+
+    def test_report_status_payload_and_header(self):
+        with patch("control_plane.requests.Session") as factory:
+            patch_call = factory.return_value.__enter__.return_value.patch
+            patch_call.return_value.__enter__.return_value.status_code = 200
+            report_status(
+                "http://localhost:8080/",
+                self.job.deployment_id,
+                " secret-token ",
+                "LIVE",
+                assigned_port=49152,
+                image_digest="sha256:abc",
+                strict=True,
+            )
+            patch_call.assert_called_once_with(
+                f"http://localhost:8080/internal/deployments/{self.job.deployment_id}/status",
+                json={"status": "LIVE", "assignedPort": 49152, "imageDigest": "sha256:abc"},
+                headers={"X-Internal-Token": "secret-token"},
+                timeout=(2, 10),
+                allow_redirects=False,
+            )
+
+    def test_report_status_strict_errors(self):
+        with patch("control_plane.requests.Session") as factory:
+            patch_call = factory.return_value.__enter__.return_value.patch
+            patch_call.return_value.__enter__.return_value.status_code = 401
+            with self.assertRaisesRegex(RuntimeError, "HTTP 401"):
+                report_status("http://localhost:8080", self.job.deployment_id, "bad", "LIVE", assigned_port=49152, strict=True)
+
+            patch_call.return_value.__enter__.return_value.status_code = 502
+            with self.assertRaises(RouteUpdateUncertain):
+                report_status("http://localhost:8080", self.job.deployment_id, "tok", "LIVE", assigned_port=49152, strict=True)
+
+            patch_call.side_effect = requests.Timeout
+            with self.assertRaises(RouteUpdateUncertain):
+                report_status("http://localhost:8080", self.job.deployment_id, "tok", "LIVE", assigned_port=49152, strict=True)
+
+    def test_single_caddy_writer_delegates_to_control_plane(self):
+        config = Config(
+            "localhost", 5672, "user", "pass", "/", "deployx.build.jobs", Path("."),
+            control_plane_url="http://localhost:8080",
+            internal_service_token="tok",
+            caddy_admin_url="http://localhost:2019",
+        )
+        actions = Mock()
+        client = Mock()
+        client.containers.get.side_effect = NotFound("legacy name absent")
+        old = actions.old
+        client.containers.list.return_value = [old]
+        candidate = actions.candidate
+        client.containers.create.return_value = candidate
+        candidate.attrs = {"NetworkSettings": {"Ports": {"8080/tcp": [{"HostPort": "49152"}]}}}
+        logs = Mock()
+
+        with (
+            patch("builder._build", return_value="sha256:img"),
+            patch("builder._health_check", actions.probe),
+            patch("builder.update_route", actions.caddy_write),
+            patch("builder.report_status", actions.status),
+        ):
+            _deploy(client, self.job, self.settings, config, logs)
+
+        actions.caddy_write.assert_not_called()
+        statuses = [c.args[3] for c in actions.status.call_args_list]
+        self.assertEqual(statuses, ["BUILDING", "DEPLOYING", "HEALTH_CHECKING", "LIVE"])
+        live_call = actions.status.call_args_list[-1]
+        self.assertEqual(live_call.kwargs, {"assigned_port": 49152, "image_digest": "sha256:img", "strict": True})
+        logs.flush.assert_called_once()
+        calls = actions.mock_calls
+        self.assertLess(
+            next(i for i, item in enumerate(calls) if item[0] == "status" and item.args[3] == "LIVE"),
+            calls.index(call.old.stop()),
+        )
+        old.remove.assert_called_once_with(force=False)
+
+    def test_failed_live_callback_preserves_previous_or_both_containers(self):
+        config = Config(
+            "localhost", 5672, "user", "pass", "/", "deployx.build.jobs", Path("."),
+            control_plane_url="http://localhost:8080",
+        )
+        for error, expect_candidate_removed in (
+            (RuntimeError("rejected"), True),
+            (RouteUpdateUncertain("timeout"), False),
+        ):
+            with self.subTest(error=type(error).__name__):
+                client = Mock()
+                client.containers.get.side_effect = NotFound("absent")
+                old = Mock()
+                client.containers.list.return_value = [old]
+                candidate = Mock()
+                client.containers.create.return_value = candidate
+                candidate.attrs = {"NetworkSettings": {"Ports": {"8080/tcp": [{"HostPort": "49152"}]}}}
+
+                def fake_status(*_args, **kwargs):
+                    if _args[3] == "LIVE":
+                        raise error
+
+                with (
+                    patch("builder._build", return_value="sha256:img"),
+                    patch("builder._health_check"),
+                    patch("builder.update_route") as caddy_write,
+                    patch("builder.report_status", side_effect=fake_status),
+                ):
+                    with self.assertRaises(type(error)):
+                        _deploy(client, self.job, self.settings, config, Mock())
+                caddy_write.assert_not_called()
+                old.stop.assert_not_called()
+                if expect_candidate_removed:
+                    candidate.remove.assert_called_once_with(force=True)
+                else:
+                    candidate.remove.assert_not_called()
+
+    def test_process_job_reports_redacted_failure_after_logs_close(self):
+        config = Config(
+            "localhost", 5672, "user", "pass", "/", "deployx.build.jobs", Path("."),
+            control_plane_url="http://localhost:8080",
+            internal_service_token="secret-tok",
+        )
+        body = json.dumps({
+            "deploymentId": "550e8400-e29b-41d4-a716-446655440000",
+            "projectId": "111e8400-e29b-41d4-a716-446655440000",
+            "projectName": "web", "repoUrl": "https://example.test/web", "branch": "main", "imageTag": "deployx/web:test",
+        }).encode()
+        events = []
+
+        class FakeLogs:
+            def __init__(self, *_args):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *_):
+                events.append("logs_closed")
+            def redact_text(self, text):
+                return text.replace("secret-tok", "[redacted]")
+            def write(self, _text):
+                pass
+
+        def fake_report(*args, **kwargs):
+            events.append(("status", args[3], kwargs.get("error_message")))
+
+        connection = Mock()
+        with (
+            patch("main.JobLogs", FakeLogs),
+            patch("main.build_and_deploy", side_effect=RuntimeError("boom secret-tok")),
+            patch("main.report_status", side_effect=fake_report),
+            redirect_stdout(io.StringIO()),
+        ):
+            _process_job(connection, Mock(), 1, body, config)
+
+        self.assertEqual(events, ["logs_closed", ("status", "FAILED", "boom [redacted]")])
+        connection.add_callback_threadsafe.assert_called_once()
