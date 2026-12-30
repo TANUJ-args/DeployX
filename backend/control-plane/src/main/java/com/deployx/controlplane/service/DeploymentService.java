@@ -3,12 +3,14 @@ package com.deployx.controlplane.service;
 import com.deployx.controlplane.dto.BuildJobMessage;
 import com.deployx.controlplane.dto.CreateDeploymentRequest;
 import com.deployx.controlplane.dto.DeploymentResponse;
+import com.deployx.controlplane.dto.DeploymentStatusUpdateRequest;
 import com.deployx.controlplane.entity.Deployment;
 import com.deployx.controlplane.entity.Project;
 import com.deployx.controlplane.exception.ResourceNotFoundException;
 import com.deployx.controlplane.repository.DeploymentRepository;
 import com.deployx.controlplane.repository.ProjectRepository;
 import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -17,18 +19,25 @@ import org.springframework.transaction.annotation.Transactional;
 public class DeploymentService {
 
     private static final String STATUS_QUEUED = "QUEUED";
+    private static final Set<String> TERMINAL_STATUSES = Set.of("LIVE", "FAILED");
 
     private final ProjectRepository projectRepository;
     private final DeploymentRepository deploymentRepository;
     private final BuildJobPublisher buildJobPublisher;
+    private final ProjectRoutingService projectRoutingService;
+    private final DeploymentLogService deploymentLogService;
 
     public DeploymentService(
             ProjectRepository projectRepository,
             DeploymentRepository deploymentRepository,
-            BuildJobPublisher buildJobPublisher) {
+            BuildJobPublisher buildJobPublisher,
+            ProjectRoutingService projectRoutingService,
+            DeploymentLogService deploymentLogService) {
         this.projectRepository = projectRepository;
         this.deploymentRepository = deploymentRepository;
         this.buildJobPublisher = buildJobPublisher;
+        this.projectRoutingService = projectRoutingService;
+        this.deploymentLogService = deploymentLogService;
     }
 
     @Transactional
@@ -50,9 +59,35 @@ public class DeploymentService {
                 project.getRepoUrl(),
                 project.getBranch(),
                 project.getContainerPort(),
-                saved.getImageTag()
+                saved.getImageTag(),
+                project.getSubdomain(),
+                project.getHealthCheckPath(),
+                project.getDeployxConfigJson()
         );
         buildJobPublisher.publish(jobMessage);
+
+        return DeploymentResponse.from(saved);
+    }
+
+    @Transactional
+    public DeploymentResponse updateStatus(UUID deploymentId, DeploymentStatusUpdateRequest request) {
+        Deployment deployment = deploymentRepository.findById(deploymentId)
+                .orElseThrow(() -> new ResourceNotFoundException("Deployment not found: " + deploymentId));
+
+        String normalizedStatus = request.status().trim().toUpperCase(Locale.ROOT);
+        deployment.setStatus(normalizedStatus);
+        if (request.assignedPort() != null) {
+            deployment.setActiveHostPort(request.assignedPort());
+        }
+
+        Deployment saved = deploymentRepository.saveAndFlush(deployment);
+
+        if ("LIVE".equals(normalizedStatus) && saved.getActiveHostPort() != null) {
+            projectRoutingService.activateRoute(saved.getProject(), saved.getActiveHostPort());
+        }
+        if (TERMINAL_STATUSES.contains(normalizedStatus)) {
+            deploymentLogService.notifyComplete(saved.getId());
+        }
 
         return DeploymentResponse.from(saved);
     }

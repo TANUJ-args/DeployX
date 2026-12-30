@@ -9,6 +9,7 @@ public record DeploymentResponse(
         UUID projectId,
         String status,
         String imageTag,
+        Integer activeHostPort,
         OffsetDateTime createdAt
 ) {
     public static DeploymentResponse from(Deployment deployment) {
@@ -17,6 +18,7 @@ public record DeploymentResponse(
                 deployment.getProject().getId(),
                 deployment.getStatus(),
                 deployment.getImageTag(),
+                deployment.getActiveHostPort(),
                 deployment.getCreatedAt()
         );
     }

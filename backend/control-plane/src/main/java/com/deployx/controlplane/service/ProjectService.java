@@ -15,28 +15,49 @@ import org.springframework.transaction.annotation.Transactional;
 public class ProjectService {
 
     private final ProjectRepository projectRepository;
+    private final DeployxConfigParser deployxConfigParser;
 
-    public ProjectService(ProjectRepository projectRepository) {
+    public ProjectService(ProjectRepository projectRepository, DeployxConfigParser deployxConfigParser) {
         this.projectRepository = projectRepository;
+        this.deployxConfigParser = deployxConfigParser;
     }
 
     @Transactional
     public ProjectResponse createProject(CreateProjectRequest request) {
         String trimmedName = request.name().trim();
+        String subdomain = Project.deriveSubdomain(trimmedName);
+
         if (projectRepository.existsByName(trimmedName)) {
             throw new DuplicateResourceException("Project with name '" + trimmedName + "' already exists");
+        }
+        if (projectRepository.existsBySubdomain(subdomain)) {
+            throw new DuplicateResourceException("Project subdomain '" + subdomain + "' already exists");
         }
 
         String branch = (request.branch() == null || request.branch().isBlank())
                 ? "main"
                 : request.branch().trim();
 
+        DeployxConfigParser.ParsedDeployxConfig parsedConfig = deployxConfigParser.parse(request.deployxYaml());
+
+        String healthCheckPath;
+        if (request.healthCheckPath() != null && !request.healthCheckPath().isBlank()) {
+            healthCheckPath = request.healthCheckPath().trim();
+        } else if (parsedConfig.healthCheckPath() != null) {
+            healthCheckPath = parsedConfig.healthCheckPath();
+        } else {
+            healthCheckPath = "/";
+        }
+
         Project project = new Project(
                 UUID.randomUUID(),
                 trimmedName,
+                subdomain,
                 request.repoUrl().trim(),
                 branch,
-                request.containerPort()
+                request.containerPort(),
+                healthCheckPath,
+                parsedConfig.json()
         );
 
         Project saved = projectRepository.saveAndFlush(project);

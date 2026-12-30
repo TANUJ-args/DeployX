@@ -29,6 +29,9 @@ public class Deployment {
     @Column(name = "image_tag", nullable = false, length = 255)
     private String imageTag;
 
+    @Column(name = "active_host_port")
+    private Integer activeHostPort;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private OffsetDateTime createdAt;
 
@@ -64,8 +67,20 @@ public class Deployment {
         return status;
     }
 
+    public void setStatus(String status) {
+        this.status = status;
+    }
+
     public String getImageTag() {
         return imageTag;
+    }
+
+    public Integer getActiveHostPort() {
+        return activeHostPort;
+    }
+
+    public void setActiveHostPort(Integer activeHostPort) {
+        this.activeHostPort = activeHostPort;
     }
 
     public OffsetDateTime getCreatedAt() {
