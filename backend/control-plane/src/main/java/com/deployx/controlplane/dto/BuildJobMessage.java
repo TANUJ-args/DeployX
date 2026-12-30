@@ -1,5 +1,8 @@
 package com.deployx.controlplane.dto;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+
+@JsonInclude(JsonInclude.Include.NON_NULL)
 public record BuildJobMessage(
         String deploymentId,
         String projectId,
@@ -7,6 +10,9 @@ public record BuildJobMessage(
         String repoUrl,
         String branch,
         int containerPort,
-        String imageTag
+        String imageTag,
+        String subdomain,
+        String healthCheckPath,
+        String deployxYamlOverride
 ) {
 }

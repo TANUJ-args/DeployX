@@ -27,6 +27,16 @@ public record CreateProjectRequest(
         @NotNull(message = "containerPort is required")
         @Min(value = 1, message = "containerPort must be between 1 and 65535")
         @Max(value = 65535, message = "containerPort must be between 1 and 65535")
-        Integer containerPort
+        Integer containerPort,
+
+        @Size(max = 255, message = "healthCheckPath must be at most 255 characters")
+        @Pattern(regexp = "^/.*$", message = "healthCheckPath must start with '/'")
+        String healthCheckPath,
+
+        @Size(max = 16384, message = "deployxYaml must be at most 16384 characters")
+        String deployxYaml
 ) {
+    public CreateProjectRequest(String name, String repoUrl, String branch, Integer containerPort) {
+        this(name, repoUrl, branch, containerPort, null, null);
+    }
 }

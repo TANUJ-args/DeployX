@@ -1,29 +1,40 @@
 import json
-import logging
 import os
 import re
 import shutil
 import stat
 import subprocess
-from dataclasses import dataclass
+import threading
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import docker
-from docker.errors import BuildError, NotFound
+import requests
+from docker.errors import DockerException, NotFound
 
-logger = logging.getLogger(__name__)
+from caddy import RouteUpdateUncertain, route_payload, update_route
+from config import Config
+from control_plane import report_status
+from job_logs import JobLogs
+from manifest import Settings, resolve_settings
+
+PROJECT_LABEL = "deployx.project-id"
+DEPLOYMENT_LABEL = "deployx.deployment-id"
+HOSTNAME_LABEL = "deployx.hostname"
 
 
 @dataclass(frozen=True)
 class BuildJob:
     deployment_id: str
+    project_id: str
     project_name: str
     repo_url: str
     branch: str
-    container_port: int
     image_tag: str
+    settings: dict = field(repr=False)
 
     @classmethod
     def from_message(cls, body: bytes) -> "BuildJob":
@@ -60,27 +71,18 @@ class BuildJob:
         if not valid_repo:
             raise ValueError("repoUrl must be an HTTP(S) repository URL without credentials, query or fragment")
 
-        port = payload.get("containerPort")
-        if type(port) is not int or not 1 <= port <= 65535:
-            raise ValueError("containerPort must be an integer from 1 to 65535")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./:-]*", payload["imageTag"]):
             raise ValueError("imageTag must be a Docker image reference")
 
         return cls(
             deployment_id=payload["deploymentId"],
+            project_id=str(UUID(payload["projectId"])),
             project_name=payload["projectName"],
             repo_url=payload["repoUrl"],
             branch=payload["branch"],
-            container_port=port,
             image_tag=payload["imageTag"],
+            settings=payload,
         )
-
-
-def _print_build_logs(events):
-    for event in events:
-        message = event.get("stream") or event.get("status") or event.get("error")
-        if message:
-            print(message.rstrip("\r\n"), flush=True)
 
 
 def _remove_read_only(function, path, exc_info):
@@ -91,49 +93,183 @@ def _remove_read_only(function, path, exc_info):
     function(path)
 
 
-def build_and_deploy(job: BuildJob, work_dir: Path) -> None:
-    temp_dir = work_dir / job.deployment_id
+def _clone(job: BuildJob, directory: Path, logs: JobLogs) -> None:
+    command = ["git", "clone", "--depth", "1", "--progress", "--branch", job.branch, "--", job.repo_url, str(directory)]
+    with subprocess.Popen(
+        command, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+    ) as process:
+        for line in process.stdout:
+            logs.write(line)
+        if code := process.wait():
+            raise RuntimeError(f"git clone failed (exit {code}). Check repository access and branch.")
+
+
+def _build(client, settings: Settings, tag: str, labels: dict, logs: JobLogs) -> str:
+    events = client.api.build(
+        path=str(settings.context), dockerfile=settings.dockerfile, tag=tag,
+        decode=True, rm=True, forcerm=True, labels=labels, use_config_proxy=False,
+    )
+    try:
+        for event in events:
+            error = event.get("error") or event.get("errorDetail", {}).get("message")
+            line = error or event.get("stream") or event.get("status")
+            if line:
+                logs.write(line)
+            if error:
+                raise RuntimeError("Docker image build failed. See the build output.")
+    finally:
+        events.close()
+    return client.images.get(tag).id
+
+
+def _previous_containers(client, name, project_id):
+    previous = client.containers.list(all=True, filters={"label": f"{PROJECT_LABEL}={project_id}"})
+    try:
+        canonical = client.containers.get(name)
+    except NotFound:
+        return previous
+    if canonical.labels.get(PROJECT_LABEL) not in (None, project_id):
+        raise RuntimeError("The canonical container name belongs to a different project")
+    if all(container.id != canonical.id for container in previous):
+        previous.append(canonical)
+    return previous
+
+
+def _health_check(container, url: str, expected_status: int, logs: JobLogs, attempts: int = 15) -> None:
+    with requests.Session() as session:
+        session.trust_env = False
+        for attempt in range(1, attempts + 1):
+            container.reload()
+            if container.status in {"exited", "dead", "restarting"}:
+                raise RuntimeError(f"Candidate container is {container.status}")
+            try:
+                with session.get(url, timeout=2, allow_redirects=False, stream=True) as response:
+                    logs.write(f"Health check {attempt}/{attempts}: HTTP {response.status_code}")
+                    if response.status_code == expected_status:
+                        return
+            except requests.RequestException as exc:
+                logs.write(f"Health check {attempt}/{attempts}: {type(exc).__name__}")
+            if attempt < attempts:
+                time.sleep(1)
+    raise RuntimeError(f"Candidate did not return HTTP {expected_status} on its health path")
+
+
+def _tail_startup(container, seconds: int, logs: JobLogs) -> None:
+    # Docker stops following automatically at the server-side deadline.
+    try:
+        stream = container.logs(stream=True, follow=True, tail=100, until=int(time.time()) + seconds + 1)
+        for chunk in stream:
+            logs.write(chunk.decode("utf-8", errors="replace"))
+    except (DockerException, requests.RequestException) as exc:
+        logs.write(f"Container log tail unavailable ({type(exc).__name__})")
+
+
+def _remove_container(container, logs: JobLogs, *, force: bool = False) -> None:
+    try:
+        if not force:
+            container.stop()
+        container.remove(force=force)
+    except NotFound:
+        pass
+    except (DockerException, requests.RequestException) as exc:
+        logs.write(f"Container cleanup failed for {container.name} ({type(exc).__name__})")
+
+
+def _deploy(client, job: BuildJob, settings: Settings, config: Config, logs: JobLogs) -> None:
+    name = f"deployx-{job.project_name}"
+    hostname = settings.hostname
+    previous = _previous_containers(client, name, job.project_id)
+    if hostname and not config.control_plane_url and not config.caddy_admin_url:
+        raise ValueError("CADDY_ADMIN_URL or CONTROL_PLANE_URL is required for a routed deployment")
+    if not hostname and any(container.labels.get(HOSTNAME_LABEL) for container in previous):
+        raise ValueError("An existing routed project requires hostname or routing.subdomain")
+
+    labels = {PROJECT_LABEL: job.project_id, DEPLOYMENT_LABEL: job.deployment_id}
+    logs.write("Building Docker image")
+    report_status(config.control_plane_url, job.deployment_id, config.internal_service_token, "BUILDING")
+    image = _build(client, settings, job.image_tag, labels, logs)
+    port_key = f"{settings.port}/tcp"
+    if hostname:
+        labels = {**labels, HOSTNAME_LABEL: hostname}
+    network = {"network": config.docker_network} if hostname else {}
+    candidate = client.containers.create(
+        image, detach=True, name=f"{name}-{uuid4().hex[:12]}", ports={port_key: None},
+        environment=settings.env, labels=labels, **network,
+    )
+    keep_candidate = False
+    try:
+        logs.write(f"Starting candidate container {candidate.name}")
+        report_status(config.control_plane_url, job.deployment_id, config.internal_service_token, "DEPLOYING")
+        candidate.start()
+        candidate.reload()
+        bindings = candidate.attrs["NetworkSettings"]["Ports"].get(port_key)
+        if not bindings:
+            raise RuntimeError("Docker assigned no host port")
+        port = int(bindings[0]["HostPort"])
+        health_url = f"http://{config.healthcheck_host}:{port}{settings.health_path}"
+        report_status(config.control_plane_url, job.deployment_id, config.internal_service_token, "HEALTH_CHECKING")
+        if config.startup_log_seconds:
+            tail = threading.Thread(target=_tail_startup, args=(candidate, config.startup_log_seconds, logs), daemon=True)
+            tail.start()
+            try:
+                _health_check(candidate, health_url, settings.health_status, logs)
+            finally:
+                tail.join(timeout=config.startup_log_seconds + 3)
+            _health_check(candidate, health_url, settings.health_status, logs, attempts=1)
+        else:
+            _health_check(candidate, health_url, settings.health_status, logs)
+
+        if config.control_plane_url:
+            # Java is the single Caddy writer when CONTROL_PLANE_URL is configured.
+            logs.write(f"Reporting LIVE status on port {port} to control plane")
+            logs.flush()
+            try:
+                report_status(
+                    config.control_plane_url,
+                    job.deployment_id,
+                    config.internal_service_token,
+                    "LIVE",
+                    assigned_port=port,
+                    image_digest=image,
+                    strict=True,
+                )
+            except RouteUpdateUncertain:
+                keep_candidate = True
+                raise
+        elif hostname:
+            logs.write(f"Updating Caddy route for {hostname}")
+            try:
+                update_route(config.caddy_admin_url, config.caddy_server,
+                             route_payload(job.project_id, hostname, config.caddy_upstream_host, port))
+            except RouteUpdateUncertain:
+                keep_candidate = True
+                raise
+        keep_candidate = True
+        for old in previous:
+            _remove_container(old, logs)
+        try:
+            candidate.rename(name)
+        except (DockerException, requests.RequestException):
+            logs.write(f"Candidate remains active as {candidate.name}. Its project label is available for cleanup.")
+        logs.write(f"[LIVE] {job.project_name} is running at http://localhost:{port}")
+    finally:
+        if not keep_candidate:
+            _remove_container(candidate, logs, force=True)
+
+
+def build_and_deploy(job: BuildJob, config: Config, logs: JobLogs) -> None:
+    temp_dir = config.work_dir / job.deployment_id
     temp_dir.mkdir(parents=True)
     try:
-        try:
-            subprocess.run(
-                ["git", "clone", "--depth", "1", "--branch", job.branch, "--", job.repo_url, str(temp_dir)],
-                check=True,
-                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except subprocess.CalledProcessError as exc:
-            raise RuntimeError(f"git clone failed (exit {exc.returncode}). Check repository access and branch.") from None
-
-        if not (temp_dir / "Dockerfile").is_file():
-            raise RuntimeError("Repository has no Dockerfile at its root")
-
+        logs.write("Cloning repository")
+        report_status(config.control_plane_url, job.deployment_id, config.internal_service_token, "CLONING")
+        _clone(job, temp_dir, logs)
+        settings = resolve_settings(temp_dir, job.settings, config.routing_domain)
+        logs.redact(settings.secret_values)
         client = docker.from_env()
         try:
-            try:
-                image, events = client.images.build(path=str(temp_dir), tag=job.image_tag, rm=True)
-            except BuildError as exc:
-                _print_build_logs(exc.build_log)
-                raise RuntimeError("Docker image build failed. See the build output.") from None
-            _print_build_logs(events)
-
-            name = f"deployx-{job.project_name}"
-            try:
-                old_container = client.containers.get(name)
-            except NotFound:
-                pass
-            else:
-                old_container.stop()
-                old_container.remove()
-
-            port_key = f"{job.container_port}/tcp"
-            container = client.containers.run(image.id, detach=True, name=name, ports={port_key: None})
-            container.reload()
-            bindings = container.attrs["NetworkSettings"]["Ports"].get(port_key)
-            if not bindings or not bindings[0].get("HostPort"):
-                raise RuntimeError(f"Docker assigned no host port for {port_key}")
-            logger.info("[LIVE] %s is running at http://localhost:%s", job.project_name, bindings[0]["HostPort"])
+            _deploy(client, job, settings, config, logs)
         finally:
             client.close()
     finally:

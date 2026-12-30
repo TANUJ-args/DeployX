@@ -3,6 +3,7 @@ package com.deployx.controlplane.service;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -10,6 +11,7 @@ import static org.mockito.Mockito.when;
 import com.deployx.controlplane.dto.BuildJobMessage;
 import com.deployx.controlplane.dto.CreateDeploymentRequest;
 import com.deployx.controlplane.dto.DeploymentResponse;
+import com.deployx.controlplane.dto.DeploymentStatusUpdateRequest;
 import com.deployx.controlplane.entity.Deployment;
 import com.deployx.controlplane.entity.Project;
 import com.deployx.controlplane.exception.ResourceNotFoundException;
@@ -36,18 +38,27 @@ class DeploymentServiceTest {
     @Mock
     private BuildJobPublisher buildJobPublisher;
 
+    @Mock
+    private ProjectRoutingService projectRoutingService;
+
+    @Mock
+    private DeploymentLogService deploymentLogService;
+
     @InjectMocks
     private DeploymentService deploymentService;
 
     @Test
-    void createDeploymentSavesQueuedRecordAndPublishesExactJobPayload() {
+    void createDeploymentSavesQueuedRecordAndPublishesPhase1AndPhase2Fields() {
         UUID projectId = UUID.randomUUID();
         Project project = new Project(
                 projectId,
                 "my-portfolio",
+                "my-portfolio",
                 "https://github.com/username/repo.git",
                 "main",
-                8080
+                8080,
+                "/healthz",
+                "{\"healthCheckPath\":\"/healthz\"}"
         );
 
         when(projectRepository.findById(projectId)).thenReturn(Optional.of(project));
@@ -58,6 +69,7 @@ class DeploymentServiceTest {
 
         assertThat(response.projectId()).isEqualTo(projectId);
         assertThat(response.status()).isEqualTo("QUEUED");
+        assertThat(response.activeHostPort()).isNull();
         assertThat(response.imageTag()).isEqualTo(
                 "deployx/my-portfolio:" + response.id().toString().substring(0, 8));
 
@@ -72,6 +84,9 @@ class DeploymentServiceTest {
         assertThat(published.branch()).isEqualTo("main");
         assertThat(published.containerPort()).isEqualTo(8080);
         assertThat(published.imageTag()).isEqualTo(response.imageTag());
+        assertThat(published.subdomain()).isEqualTo("my-portfolio");
+        assertThat(published.healthCheckPath()).isEqualTo("/healthz");
+        assertThat(published.deployxYamlOverride()).isEqualTo("{\"healthCheckPath\":\"/healthz\"}");
     }
 
     @Test
@@ -83,6 +98,47 @@ class DeploymentServiceTest {
                 .isInstanceOf(ResourceNotFoundException.class);
 
         verifyNoInteractions(deploymentRepository, buildJobPublisher);
+    }
+
+    @Test
+    void updateStatusLiveWithPortActivatesCaddyRouteAndCompletesLogs() {
+        UUID projectId = UUID.randomUUID();
+        UUID deploymentId = UUID.randomUUID();
+        Project project = new Project(projectId, "my-app", "https://github.com/u/r.git", "main", 3000);
+        Deployment deployment = new Deployment(deploymentId, project, "DEPLOYING", "deployx/my-app:12345678");
+
+        when(deploymentRepository.findById(deploymentId)).thenReturn(Optional.of(deployment));
+        when(deploymentRepository.saveAndFlush(deployment)).thenReturn(deployment);
+
+        DeploymentResponse response = deploymentService.updateStatus(
+                deploymentId,
+                new DeploymentStatusUpdateRequest("live", 54321, null, null)
+        );
+
+        assertThat(response.status()).isEqualTo("LIVE");
+        assertThat(response.activeHostPort()).isEqualTo(54321);
+        verify(projectRoutingService).activateRoute(project, 54321);
+        verify(deploymentLogService).notifyComplete(deploymentId);
+    }
+
+    @Test
+    void updateStatusBuildingDoesNotActivateRouteOrCompleteLogs() {
+        UUID projectId = UUID.randomUUID();
+        UUID deploymentId = UUID.randomUUID();
+        Project project = new Project(projectId, "my-app", "https://github.com/u/r.git", "main", 3000);
+        Deployment deployment = new Deployment(deploymentId, project, "QUEUED", "deployx/my-app:12345678");
+
+        when(deploymentRepository.findById(deploymentId)).thenReturn(Optional.of(deployment));
+        when(deploymentRepository.saveAndFlush(deployment)).thenReturn(deployment);
+
+        DeploymentResponse response = deploymentService.updateStatus(
+                deploymentId,
+                new DeploymentStatusUpdateRequest("BUILDING", null, null, null)
+        );
+
+        assertThat(response.status()).isEqualTo("BUILDING");
+        verify(projectRoutingService, never()).activateRoute(any(), any(Integer.class));
+        verify(deploymentLogService, never()).notifyComplete(any());
     }
 
     @Test
