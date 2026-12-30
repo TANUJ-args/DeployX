@@ -20,4 +20,9 @@ public interface BuildLogRepository extends JpaRepository<BuildLog, Long> {
             UUID deploymentId,
             Integer sequence,
             Pageable pageable);
+
+    List<BuildLog> findByDeploymentIdAndSequenceGreaterThanOrderBySequenceDesc(
+            UUID deploymentId,
+            Integer sequence,
+            Pageable pageable);
 }

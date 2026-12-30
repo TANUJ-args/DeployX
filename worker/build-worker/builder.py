@@ -108,6 +108,31 @@ def _clone(job: BuildJob, directory: Path, logs: JobLogs) -> None:
             raise RuntimeError(f"git clone failed (exit {code}). Check repository access and branch.")
 
 
+_PULL_NOISE_STATUSES = {
+    "pulling fs layer",
+    "waiting",
+    "downloading",
+    "verifying checksum",
+    "download complete",
+    "extracting",
+    "pull complete",
+    "already exists",
+    "preparing",
+}
+
+
+def _is_pull_noise(event: dict) -> bool:
+    if event.get("error") or event.get("errorDetail") or event.get("stream"):
+        return False
+    status = event.get("status")
+    if not isinstance(status, str):
+        return False
+    normalized = status.strip().lower()
+    if normalized in _PULL_NOISE_STATUSES:
+        return True
+    return normalized.startswith(("downloading ", "extracting "))
+
+
 def _build(client, settings: Settings, tag: str, labels: dict, logs: JobLogs) -> str:
     events = client.api.build(
         path=str(settings.context), dockerfile=settings.dockerfile, tag=tag,
@@ -115,6 +140,8 @@ def _build(client, settings: Settings, tag: str, labels: dict, logs: JobLogs) ->
     )
     try:
         for event in events:
+            if _is_pull_noise(event):
+                continue
             error = event.get("error") or event.get("errorDetail", {}).get("message")
             line = error or event.get("stream") or event.get("status")
             if line:

@@ -74,18 +74,31 @@ class DeploymentLogServiceTest {
 
     @Test
     void streamLogsReplaysPersistedLinesAndHandlesMissingDeployment() {
-        DeploymentLogService service = new DeploymentLogService(deploymentRepository, buildLogRepository, 500, 60_000);
+        DeploymentLogService service = new DeploymentLogService(deploymentRepository, buildLogRepository, 2000, 60_000);
         UUID deploymentId = UUID.randomUUID();
         Project project = new Project(UUID.randomUUID(), "my-app", "https://github.com/u/r.git", "main", 3000);
         Deployment deployment = new Deployment(deploymentId, project, "LIVE", "deployx/my-app:12345678");
 
         when(deploymentRepository.findById(deploymentId)).thenReturn(Optional.of(deployment));
-        when(buildLogRepository.findByDeploymentIdAndSequenceGreaterThanOrderBySequenceAsc(
+        when(buildLogRepository.findByDeploymentIdAndSequenceGreaterThanOrderBySequenceDesc(
                 eq(deploymentId), eq(-1), any(Pageable.class)))
-                .thenReturn(List.of(new BuildLog(deployment, 0, "hello", OffsetDateTime.now())));
+                .thenReturn(List.of(
+                        new BuildLog(deployment, 2, "live", OffsetDateTime.now()),
+                        new BuildLog(deployment, 1, "hello", OffsetDateTime.now())
+                ));
 
         SseEmitter emitter = service.streamLogs(deploymentId, -1);
         assertThat(emitter).isNotNull();
+        verify(buildLogRepository).findByDeploymentIdAndSequenceGreaterThanOrderBySequenceDesc(
+                eq(deploymentId), eq(-1), any(Pageable.class));
+
+        when(buildLogRepository.findByDeploymentIdAndSequenceGreaterThanOrderBySequenceAsc(
+                eq(deploymentId), eq(1), any(Pageable.class)))
+                .thenReturn(List.of(new BuildLog(deployment, 2, "live", OffsetDateTime.now())));
+        SseEmitter incremental = service.streamLogs(deploymentId, 1);
+        assertThat(incremental).isNotNull();
+        verify(buildLogRepository).findByDeploymentIdAndSequenceGreaterThanOrderBySequenceAsc(
+                eq(deploymentId), eq(1), any(Pageable.class));
 
         UUID missingId = UUID.randomUUID();
         when(deploymentRepository.findById(missingId)).thenReturn(Optional.empty());

@@ -49,5 +49,5 @@ deployx:
   security:
     internal-service-token: ${INTERNAL_SERVICE_TOKEN:}
   logs:
-    replay-limit: ${DEPLOYX_LOG_REPLAY_LIMIT:500}
+    replay-limit: ${DEPLOYX_LOG_REPLAY_LIMIT:2000}
     sse-timeout-ms: ${DEPLOYX_SSE_TIMEOUT_MS:1800000}

@@ -11,6 +11,7 @@ import com.deployx.controlplane.repository.DeploymentRepository;
 import java.io.IOException;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
@@ -45,7 +46,7 @@ public class DeploymentLogService {
     public DeploymentLogService(
             DeploymentRepository deploymentRepository,
             BuildLogRepository buildLogRepository,
-            @Value("${deployx.logs.replay-limit:500}") int replayLimit,
+            @Value("${deployx.logs.replay-limit:2000}") int replayLimit,
             @Value("${deployx.logs.sse-timeout-ms:1800000}") long sseTimeoutMs) {
         this.deploymentRepository = deploymentRepository;
         this.buildLogRepository = buildLogRepository;
@@ -137,11 +138,26 @@ public class DeploymentLogService {
         });
         emitter.onError(ex -> removeSubscriber(deploymentId, subscriber));
 
-        List<BuildLog> replayed = buildLogRepository.findByDeploymentIdAndSequenceGreaterThanOrderBySequenceAsc(
-                deploymentId,
-                fromSequence,
-                PageRequest.of(0, replayLimit)
-        );
+        // On full replay (fromSequence < 0), fetch the latest replayLimit rows so completion/failure
+        // tail lines are never eclipsed by early build or pull output.
+        List<BuildLog> replayed;
+        if (fromSequence < 0) {
+            List<BuildLog> latest = new ArrayList<>(
+                    buildLogRepository.findByDeploymentIdAndSequenceGreaterThanOrderBySequenceDesc(
+                            deploymentId,
+                            fromSequence,
+                            PageRequest.of(0, replayLimit)
+                    )
+            );
+            Collections.reverse(latest);
+            replayed = latest;
+        } else {
+            replayed = buildLogRepository.findByDeploymentIdAndSequenceGreaterThanOrderBySequenceAsc(
+                    deploymentId,
+                    fromSequence,
+                    PageRequest.of(0, replayLimit)
+            );
+        }
 
         List<LogStreamEvent> replayEvents = replayed.stream()
                 .map(entry -> LogStreamEvent.line(

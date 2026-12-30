@@ -9,7 +9,7 @@ from unittest.mock import Mock, call, patch
 import requests
 from docker.errors import NotFound
 
-from builder import BuildJob, _deploy
+from builder import BuildJob, _build, _deploy, _is_pull_noise
 from caddy import RouteUpdateUncertain, route_payload, update_route
 from config import Config
 from control_plane import report_status
@@ -444,3 +444,48 @@ class ControlPlaneAlignmentTests(unittest.TestCase):
 
         self.assertEqual(events, ["logs_closed", ("status", "FAILED", "boom [redacted]")])
         connection.add_callback_threadsafe.assert_called_once()
+
+
+class BuildLogNoiseFilterTests(unittest.TestCase):
+    def test_suppresses_docker_pull_progress_and_keeps_milestones_and_errors(self):
+        events = [
+            {"status": "Pulling from library/node", "id": "22"},
+            {"status": "Pulling fs layer", "id": "abc"},
+            {"status": "Waiting", "id": "def"},
+            {"status": "Downloading", "progress": "[==> ] 1MB/10MB", "id": "abc"},
+            {"status": "Downloading 2.0MB/10MB", "id": "abc"},
+            {"status": "Verifying Checksum", "id": "abc"},
+            {"status": "Download complete", "id": "abc"},
+            {"status": "Extracting", "progress": "[====>] 10MB/10MB", "id": "abc"},
+            {"status": "Extracting 10MB/10MB", "id": "abc"},
+            {"status": "Pull complete", "id": "abc"},
+            {"status": "Already exists", "id": "ghi"},
+            {"status": "Preparing", "id": "jkl"},
+            {"status": "Digest: sha256:1234"},
+            {"status": "Status: Downloaded newer image for node:22"},
+            {"status": "DONE"},
+            {"stream": "Step 1/4 : FROM node:22\n"},
+            {"status": "Downloading", "error": "Downloading failed: timeout"},
+        ]
+        self.assertTrue(_is_pull_noise({"status": "Downloading"}))
+        self.assertFalse(_is_pull_noise({"status": "Pulling from library/node"}))
+        self.assertFalse(_is_pull_noise({"status": "Downloading", "error": "boom"}))
+
+        client = Mock()
+        client.api.build.return_value = (event for event in events)
+        client.images.get.return_value = Mock(id="sha256:done")
+        logs = Mock()
+        settings = Settings(Path("."), "Dockerfile", 3000, {}, "/", 200, None)
+
+        with self.assertRaisesRegex(RuntimeError, "Docker image build failed"):
+            _build(client, settings, "deployx/app:1", {}, logs)
+
+        written = [c.args[0] for c in logs.write.call_args_list]
+        self.assertEqual(written, [
+            "Pulling from library/node",
+            "Digest: sha256:1234",
+            "Status: Downloaded newer image for node:22",
+            "DONE",
+            "Step 1/4 : FROM node:22\n",
+            "Downloading failed: timeout",
+        ])
