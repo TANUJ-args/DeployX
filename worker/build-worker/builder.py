@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import re
 import shutil
@@ -20,6 +21,8 @@ from config import Config
 from control_plane import report_status
 from job_logs import JobLogs
 from manifest import Settings, resolve_settings
+
+logger = logging.getLogger(__name__)
 
 PROJECT_LABEL = "deployx.project-id"
 DEPLOYMENT_LABEL = "deployx.deployment-id"
@@ -105,6 +108,31 @@ def _clone(job: BuildJob, directory: Path, logs: JobLogs) -> None:
             raise RuntimeError(f"git clone failed (exit {code}). Check repository access and branch.")
 
 
+_PULL_NOISE_STATUSES = {
+    "pulling fs layer",
+    "waiting",
+    "downloading",
+    "verifying checksum",
+    "download complete",
+    "extracting",
+    "pull complete",
+    "already exists",
+    "preparing",
+}
+
+
+def _is_pull_noise(event: dict) -> bool:
+    if event.get("error") or event.get("errorDetail") or event.get("stream"):
+        return False
+    status = event.get("status")
+    if not isinstance(status, str):
+        return False
+    normalized = status.strip().lower()
+    if normalized in _PULL_NOISE_STATUSES:
+        return True
+    return normalized.startswith(("downloading ", "extracting "))
+
+
 def _build(client, settings: Settings, tag: str, labels: dict, logs: JobLogs) -> str:
     events = client.api.build(
         path=str(settings.context), dockerfile=settings.dockerfile, tag=tag,
@@ -112,6 +140,8 @@ def _build(client, settings: Settings, tag: str, labels: dict, logs: JobLogs) ->
     )
     try:
         for event in events:
+            if _is_pull_noise(event):
+                continue
             error = event.get("error") or event.get("errorDetail", {}).get("message")
             line = error or event.get("stream") or event.get("status")
             if line:
@@ -165,7 +195,7 @@ def _tail_startup(container, seconds: int, logs: JobLogs) -> None:
         logs.write(f"Container log tail unavailable ({type(exc).__name__})")
 
 
-def _remove_container(container, logs: JobLogs, *, force: bool = False) -> None:
+def _remove_container(container, logs: JobLogs, *, force: bool = False, local_only: bool = False) -> None:
     try:
         if not force:
             container.stop()
@@ -173,7 +203,11 @@ def _remove_container(container, logs: JobLogs, *, force: bool = False) -> None:
     except NotFound:
         pass
     except (DockerException, requests.RequestException) as exc:
-        logs.write(f"Container cleanup failed for {container.name} ({type(exc).__name__})")
+        message = f"Container cleanup failed for {container.name} ({type(exc).__name__})"
+        if local_only:
+            logger.warning("%s", message)
+        else:
+            logs.write(message)
 
 
 def _deploy(client, job: BuildJob, settings: Settings, config: Config, logs: JobLogs) -> None:
@@ -220,9 +254,15 @@ def _deploy(client, job: BuildJob, settings: Settings, config: Config, logs: Job
         else:
             _health_check(candidate, health_url, settings.health_status, logs)
 
+        live_reported = False
         if config.control_plane_url:
             # Java is the single Caddy writer when CONTROL_PLANE_URL is configured.
-            logs.write(f"Reporting LIVE status on port {port} to control plane")
+            # Flush final remote log line before PATCH LIVE triggers notifyComplete() / event:done.
+            route_note = f" (target route http://{hostname})" if hostname else ""
+            logs.write(
+                f"Candidate {job.project_name} is healthy at http://localhost:{port}{route_note}; "
+                "reporting LIVE status to control plane"
+            )
             logs.flush()
             try:
                 report_status(
@@ -237,6 +277,7 @@ def _deploy(client, job: BuildJob, settings: Settings, config: Config, logs: Job
             except RouteUpdateUncertain:
                 keep_candidate = True
                 raise
+            live_reported = True
         elif hostname:
             logs.write(f"Updating Caddy route for {hostname}")
             try:
@@ -247,12 +288,20 @@ def _deploy(client, job: BuildJob, settings: Settings, config: Config, logs: Job
                 raise
         keep_candidate = True
         for old in previous:
-            _remove_container(old, logs)
+            _remove_container(old, logs, local_only=live_reported)
         try:
             candidate.rename(name)
         except (DockerException, requests.RequestException):
-            logs.write(f"Candidate remains active as {candidate.name}. Its project label is available for cleanup.")
-        logs.write(f"[LIVE] {job.project_name} is running at http://localhost:{port}")
+            message = f"Candidate remains active as {candidate.name}. Its project label is available for cleanup."
+            if live_reported:
+                logger.warning("%s", message)
+            else:
+                logs.write(message)
+        live_message = f"[LIVE] {job.project_name} is running at http://localhost:{port}"
+        if live_reported:
+            logger.info("%s", live_message)
+        else:
+            logs.write(live_message)
     finally:
         if not keep_candidate:
             _remove_container(candidate, logs, force=True)

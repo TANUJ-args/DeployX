@@ -9,7 +9,7 @@ from unittest.mock import Mock, call, patch
 import requests
 from docker.errors import NotFound
 
-from builder import BuildJob, _deploy
+from builder import BuildJob, _build, _deploy, _is_pull_noise
 from caddy import RouteUpdateUncertain, route_payload, update_route
 from config import Config
 from control_plane import report_status
@@ -303,13 +303,14 @@ class ControlPlaneAlignmentTests(unittest.TestCase):
         candidate = actions.candidate
         client.containers.create.return_value = candidate
         candidate.attrs = {"NetworkSettings": {"Ports": {"8080/tcp": [{"HostPort": "49152"}]}}}
-        logs = Mock()
+        logs = actions.logs
 
         with (
             patch("builder._build", return_value="sha256:img"),
             patch("builder._health_check", actions.probe),
             patch("builder.update_route", actions.caddy_write),
             patch("builder.report_status", actions.status),
+            self.assertLogs("builder", level="INFO") as builder_logs,
         ):
             _deploy(client, self.job, self.settings, config, logs)
 
@@ -320,11 +321,52 @@ class ControlPlaneAlignmentTests(unittest.TestCase):
         self.assertEqual(live_call.kwargs, {"assigned_port": 49152, "image_digest": "sha256:img", "strict": True})
         logs.flush.assert_called_once()
         calls = actions.mock_calls
-        self.assertLess(
-            next(i for i, item in enumerate(calls) if item[0] == "status" and item.args[3] == "LIVE"),
-            calls.index(call.old.stop()),
-        )
+        last_write_idx = max(i for i, item in enumerate(calls) if item[0] == "logs.write")
+        flush_idx = next(i for i, item in enumerate(calls) if item[0] == "logs.flush")
+        live_idx = next(i for i, item in enumerate(calls) if item[0] == "status" and item.args[3] == "LIVE")
+        self.assertLess(last_write_idx, flush_idx)
+        self.assertLess(flush_idx, live_idx)
+        self.assertLess(live_idx, calls.index(call.old.stop()))
+        last_remote_line = calls[last_write_idx].args[0]
+        self.assertIn("http://localhost:49152", last_remote_line)
+        self.assertIn("http://web.example.test", last_remote_line)
+        self.assertTrue(any("[LIVE] web is running at http://localhost:49152" in m for m in builder_logs.output))
         old.remove.assert_called_once_with(force=False)
+
+    def test_no_remote_log_after_live_even_when_cleanup_or_rename_fails(self):
+        config = Config(
+            "localhost", 5672, "user", "pass", "/", "deployx.build.jobs", Path("."),
+            control_plane_url="http://localhost:8080",
+        )
+        actions = Mock()
+        client = Mock()
+        client.containers.get.side_effect = NotFound("legacy name absent")
+        old = actions.old
+        old.stop.side_effect = requests.ConnectionError("stop failed")
+        client.containers.list.return_value = [old]
+        candidate = actions.candidate
+        candidate.rename.side_effect = requests.ConnectionError("rename failed")
+        client.containers.create.return_value = candidate
+        candidate.attrs = {"NetworkSettings": {"Ports": {"8080/tcp": [{"HostPort": "49152"}]}}}
+        logs = actions.logs
+
+        with (
+            patch("builder._build", return_value="sha256:img"),
+            patch("builder._health_check", actions.probe),
+            patch("builder.report_status", actions.status),
+            self.assertLogs("builder", level="INFO") as builder_logs,
+        ):
+            _deploy(client, self.job, self.settings, config, logs)
+
+        calls = actions.mock_calls
+        last_write_idx = max(i for i, item in enumerate(calls) if item[0] == "logs.write")
+        flush_idx = next(i for i, item in enumerate(calls) if item[0] == "logs.flush")
+        live_idx = next(i for i, item in enumerate(calls) if item[0] == "status" and item.args[3] == "LIVE")
+        self.assertLess(last_write_idx, flush_idx)
+        self.assertLess(flush_idx, live_idx)
+        self.assertTrue(any("Container cleanup failed" in m for m in builder_logs.output))
+        self.assertTrue(any("Candidate remains active" in m for m in builder_logs.output))
+        self.assertTrue(any("[LIVE] web is running at http://localhost:49152" in m for m in builder_logs.output))
 
     def test_failed_live_callback_preserves_previous_or_both_containers(self):
         config = Config(
@@ -402,3 +444,48 @@ class ControlPlaneAlignmentTests(unittest.TestCase):
 
         self.assertEqual(events, ["logs_closed", ("status", "FAILED", "boom [redacted]")])
         connection.add_callback_threadsafe.assert_called_once()
+
+
+class BuildLogNoiseFilterTests(unittest.TestCase):
+    def test_suppresses_docker_pull_progress_and_keeps_milestones_and_errors(self):
+        events = [
+            {"status": "Pulling from library/node", "id": "22"},
+            {"status": "Pulling fs layer", "id": "abc"},
+            {"status": "Waiting", "id": "def"},
+            {"status": "Downloading", "progress": "[==> ] 1MB/10MB", "id": "abc"},
+            {"status": "Downloading 2.0MB/10MB", "id": "abc"},
+            {"status": "Verifying Checksum", "id": "abc"},
+            {"status": "Download complete", "id": "abc"},
+            {"status": "Extracting", "progress": "[====>] 10MB/10MB", "id": "abc"},
+            {"status": "Extracting 10MB/10MB", "id": "abc"},
+            {"status": "Pull complete", "id": "abc"},
+            {"status": "Already exists", "id": "ghi"},
+            {"status": "Preparing", "id": "jkl"},
+            {"status": "Digest: sha256:1234"},
+            {"status": "Status: Downloaded newer image for node:22"},
+            {"status": "DONE"},
+            {"stream": "Step 1/4 : FROM node:22\n"},
+            {"status": "Downloading", "error": "Downloading failed: timeout"},
+        ]
+        self.assertTrue(_is_pull_noise({"status": "Downloading"}))
+        self.assertFalse(_is_pull_noise({"status": "Pulling from library/node"}))
+        self.assertFalse(_is_pull_noise({"status": "Downloading", "error": "boom"}))
+
+        client = Mock()
+        client.api.build.return_value = (event for event in events)
+        client.images.get.return_value = Mock(id="sha256:done")
+        logs = Mock()
+        settings = Settings(Path("."), "Dockerfile", 3000, {}, "/", 200, None)
+
+        with self.assertRaisesRegex(RuntimeError, "Docker image build failed"):
+            _build(client, settings, "deployx/app:1", {}, logs)
+
+        written = [c.args[0] for c in logs.write.call_args_list]
+        self.assertEqual(written, [
+            "Pulling from library/node",
+            "Digest: sha256:1234",
+            "Status: Downloaded newer image for node:22",
+            "DONE",
+            "Step 1/4 : FROM node:22\n",
+            "Downloading failed: timeout",
+        ])
