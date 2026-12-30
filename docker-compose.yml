@@ -66,6 +66,32 @@ services:
     networks:
       - deployx-net
 
+  # Optional Cloudflare Tunnel edge ingress (disabled by default for local *.localhost dev).
+  # Start with: docker compose --profile tunnel up -d
+  #
+  # Recommended .env.example / .env variables:
+  #   TUNNEL_TOKEN=<token-from-cloudflare-zero-trust-dashboard>
+  #   DEPLOYX_BASE_DOMAIN=yourdomain.com   # local default: localhost
+  #   DEPLOYX_PUBLIC_SCHEME=https          # local default: http
+  #
+  # Cloudflare Zero Trust Tunnel public hostname setup:
+  #   - Wildcard app subdomains: *.yourdomain.com -> HTTP -> http://caddy:80
+  #   - (Optional) Root domain: yourdomain.com -> HTTP -> http://caddy:80
+  #   - Protect dashboard/admin hostnames with Cloudflare Access; keep deployed apps public.
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: deployx-cloudflared
+    restart: unless-stopped
+    profiles: ["tunnel"]
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+    depends_on:
+      caddy:
+        condition: service_healthy
+    networks:
+      - deployx-net
+
 volumes:
   postgres_data:
   rabbitmq_data:

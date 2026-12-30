@@ -17,6 +17,7 @@ import com.deployx.controlplane.entity.Project;
 import com.deployx.controlplane.exception.ResourceNotFoundException;
 import com.deployx.controlplane.repository.DeploymentRepository;
 import com.deployx.controlplane.repository.ProjectRepository;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
@@ -139,6 +140,33 @@ class DeploymentServiceTest {
         assertThat(response.status()).isEqualTo("BUILDING");
         verify(projectRoutingService, never()).activateRoute(any(), any(Integer.class));
         verify(deploymentLogService, never()).notifyComplete(any());
+    }
+
+    @Test
+    void listProjectDeploymentsReturnsDeploymentsInRepositoryOrder() {
+        UUID projectId = UUID.randomUUID();
+        Project project = new Project(projectId, "my-app", "https://github.com/u/r.git", "main", 3000);
+        Deployment newer = new Deployment(UUID.randomUUID(), project, "LIVE", "deployx/my-app:22222222");
+        Deployment older = new Deployment(UUID.randomUUID(), project, "FAILED", "deployx/my-app:11111111");
+
+        when(projectRepository.existsById(projectId)).thenReturn(true);
+        when(deploymentRepository.findByProjectIdOrderByCreatedAtDesc(projectId))
+                .thenReturn(List.of(newer, older));
+
+        List<DeploymentResponse> results = deploymentService.listProjectDeployments(projectId);
+
+        assertThat(results)
+                .extracting(DeploymentResponse::id)
+                .containsExactly(newer.getId(), older.getId());
+    }
+
+    @Test
+    void listProjectDeploymentsThrowsWhenProjectDoesNotExist() {
+        UUID missingProjectId = UUID.randomUUID();
+        when(projectRepository.existsById(missingProjectId)).thenReturn(false);
+
+        assertThatThrownBy(() -> deploymentService.listProjectDeployments(missingProjectId))
+                .isInstanceOf(ResourceNotFoundException.class);
     }
 
     @Test

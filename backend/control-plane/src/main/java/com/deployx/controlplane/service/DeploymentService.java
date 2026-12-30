@@ -9,6 +9,7 @@ import com.deployx.controlplane.entity.Project;
 import com.deployx.controlplane.exception.ResourceNotFoundException;
 import com.deployx.controlplane.repository.DeploymentRepository;
 import com.deployx.controlplane.repository.ProjectRepository;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
@@ -67,6 +68,17 @@ public class DeploymentService {
         buildJobPublisher.publish(jobMessage);
 
         return DeploymentResponse.from(saved);
+    }
+
+    @Transactional(readOnly = true)
+    public List<DeploymentResponse> listProjectDeployments(UUID projectId) {
+        if (!projectRepository.existsById(projectId)) {
+            throw new ResourceNotFoundException("Project not found: " + projectId);
+        }
+        return deploymentRepository.findByProjectIdOrderByCreatedAtDesc(projectId)
+                .stream()
+                .map(DeploymentResponse::from)
+                .toList();
     }
 
     @Transactional

@@ -4,6 +4,7 @@ import com.deployx.controlplane.dto.CreateProjectRequest;
 import com.deployx.controlplane.dto.ProjectResponse;
 import com.deployx.controlplane.entity.Project;
 import com.deployx.controlplane.exception.DuplicateResourceException;
+import com.deployx.controlplane.exception.ResourceNotFoundException;
 import com.deployx.controlplane.repository.ProjectRepository;
 import java.util.List;
 import java.util.UUID;
@@ -16,10 +17,15 @@ public class ProjectService {
 
     private final ProjectRepository projectRepository;
     private final DeployxConfigParser deployxConfigParser;
+    private final ProjectRoutingService projectRoutingService;
 
-    public ProjectService(ProjectRepository projectRepository, DeployxConfigParser deployxConfigParser) {
+    public ProjectService(
+            ProjectRepository projectRepository,
+            DeployxConfigParser deployxConfigParser,
+            ProjectRoutingService projectRoutingService) {
         this.projectRepository = projectRepository;
         this.deployxConfigParser = deployxConfigParser;
+        this.projectRoutingService = projectRoutingService;
     }
 
     @Transactional
@@ -70,5 +76,14 @@ public class ProjectService {
                 .stream()
                 .map(ProjectResponse::from)
                 .toList();
+    }
+
+    @Transactional
+    public void deleteProject(UUID projectId) {
+        Project project = projectRepository.findById(projectId)
+                .orElseThrow(() -> new ResourceNotFoundException("Project not found: " + projectId));
+        projectRoutingService.removeRoute(project);
+        projectRepository.delete(project);
+        projectRepository.flush();
     }
 }
