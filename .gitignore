@@ -1,0 +1,33 @@
+# Environment & secrets
+.env
+.env.local
+*.key
+*.pem
+
+# Java / Maven
+target/
+*.class
+*.jar
+*.war
+.mvn/wrapper/maven-wrapper.jar
+
+# IDEs
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.project
+.classpath
+.settings/
+
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db
