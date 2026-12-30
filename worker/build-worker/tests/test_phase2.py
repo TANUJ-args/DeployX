@@ -303,13 +303,14 @@ class ControlPlaneAlignmentTests(unittest.TestCase):
         candidate = actions.candidate
         client.containers.create.return_value = candidate
         candidate.attrs = {"NetworkSettings": {"Ports": {"8080/tcp": [{"HostPort": "49152"}]}}}
-        logs = Mock()
+        logs = actions.logs
 
         with (
             patch("builder._build", return_value="sha256:img"),
             patch("builder._health_check", actions.probe),
             patch("builder.update_route", actions.caddy_write),
             patch("builder.report_status", actions.status),
+            self.assertLogs("builder", level="INFO") as builder_logs,
         ):
             _deploy(client, self.job, self.settings, config, logs)
 
@@ -320,11 +321,52 @@ class ControlPlaneAlignmentTests(unittest.TestCase):
         self.assertEqual(live_call.kwargs, {"assigned_port": 49152, "image_digest": "sha256:img", "strict": True})
         logs.flush.assert_called_once()
         calls = actions.mock_calls
-        self.assertLess(
-            next(i for i, item in enumerate(calls) if item[0] == "status" and item.args[3] == "LIVE"),
-            calls.index(call.old.stop()),
-        )
+        last_write_idx = max(i for i, item in enumerate(calls) if item[0] == "logs.write")
+        flush_idx = next(i for i, item in enumerate(calls) if item[0] == "logs.flush")
+        live_idx = next(i for i, item in enumerate(calls) if item[0] == "status" and item.args[3] == "LIVE")
+        self.assertLess(last_write_idx, flush_idx)
+        self.assertLess(flush_idx, live_idx)
+        self.assertLess(live_idx, calls.index(call.old.stop()))
+        last_remote_line = calls[last_write_idx].args[0]
+        self.assertIn("http://localhost:49152", last_remote_line)
+        self.assertIn("http://web.example.test", last_remote_line)
+        self.assertTrue(any("[LIVE] web is running at http://localhost:49152" in m for m in builder_logs.output))
         old.remove.assert_called_once_with(force=False)
+
+    def test_no_remote_log_after_live_even_when_cleanup_or_rename_fails(self):
+        config = Config(
+            "localhost", 5672, "user", "pass", "/", "deployx.build.jobs", Path("."),
+            control_plane_url="http://localhost:8080",
+        )
+        actions = Mock()
+        client = Mock()
+        client.containers.get.side_effect = NotFound("legacy name absent")
+        old = actions.old
+        old.stop.side_effect = requests.ConnectionError("stop failed")
+        client.containers.list.return_value = [old]
+        candidate = actions.candidate
+        candidate.rename.side_effect = requests.ConnectionError("rename failed")
+        client.containers.create.return_value = candidate
+        candidate.attrs = {"NetworkSettings": {"Ports": {"8080/tcp": [{"HostPort": "49152"}]}}}
+        logs = actions.logs
+
+        with (
+            patch("builder._build", return_value="sha256:img"),
+            patch("builder._health_check", actions.probe),
+            patch("builder.report_status", actions.status),
+            self.assertLogs("builder", level="INFO") as builder_logs,
+        ):
+            _deploy(client, self.job, self.settings, config, logs)
+
+        calls = actions.mock_calls
+        last_write_idx = max(i for i, item in enumerate(calls) if item[0] == "logs.write")
+        flush_idx = next(i for i, item in enumerate(calls) if item[0] == "logs.flush")
+        live_idx = next(i for i, item in enumerate(calls) if item[0] == "status" and item.args[3] == "LIVE")
+        self.assertLess(last_write_idx, flush_idx)
+        self.assertLess(flush_idx, live_idx)
+        self.assertTrue(any("Container cleanup failed" in m for m in builder_logs.output))
+        self.assertTrue(any("Candidate remains active" in m for m in builder_logs.output))
+        self.assertTrue(any("[LIVE] web is running at http://localhost:49152" in m for m in builder_logs.output))
 
     def test_failed_live_callback_preserves_previous_or_both_containers(self):
         config = Config(
