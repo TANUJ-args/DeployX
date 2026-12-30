@@ -1,8 +1,10 @@
 package com.deployx.controlplane.controller;
 
 import com.deployx.controlplane.dto.CreateProjectRequest;
+import com.deployx.controlplane.dto.DeploymentResponse;
 import com.deployx.controlplane.dto.ProjectResponse;
 import com.deployx.controlplane.dto.ProjectRouteResponse;
+import com.deployx.controlplane.service.DeploymentService;
 import com.deployx.controlplane.service.ProjectRoutingService;
 import com.deployx.controlplane.service.ProjectService;
 import jakarta.validation.Valid;
@@ -10,6 +12,7 @@ import java.util.List;
 import java.util.UUID;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -23,10 +26,15 @@ public class ProjectController {
 
     private final ProjectService projectService;
     private final ProjectRoutingService projectRoutingService;
+    private final DeploymentService deploymentService;
 
-    public ProjectController(ProjectService projectService, ProjectRoutingService projectRoutingService) {
+    public ProjectController(
+            ProjectService projectService,
+            ProjectRoutingService projectRoutingService,
+            DeploymentService deploymentService) {
         this.projectService = projectService;
         this.projectRoutingService = projectRoutingService;
+        this.deploymentService = deploymentService;
     }
 
     @PostMapping
@@ -40,8 +48,19 @@ public class ProjectController {
         return ResponseEntity.ok(projectService.listProjects());
     }
 
+    @GetMapping("/{id}/deployments")
+    public ResponseEntity<List<DeploymentResponse>> listProjectDeployments(@PathVariable UUID id) {
+        return ResponseEntity.ok(deploymentService.listProjectDeployments(id));
+    }
+
     @GetMapping("/{id}/route")
     public ResponseEntity<ProjectRouteResponse> getProjectRoute(@PathVariable UUID id) {
         return ResponseEntity.ok(projectRoutingService.getProjectRoute(id));
+    }
+
+    @DeleteMapping("/{id}")
+    public ResponseEntity<Void> deleteProject(@PathVariable UUID id) {
+        projectService.deleteProject(id);
+        return ResponseEntity.noContent().build();
     }
 }

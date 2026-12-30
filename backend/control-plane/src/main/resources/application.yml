@@ -35,7 +35,9 @@ management:
 deployx:
   app:
     name: DeployX
-    version: 0.2.0
+    version: 0.3.0
+  cors:
+    allowed-origins: ${DEPLOYX_CORS_ORIGINS:http://localhost:5173,http://127.0.0.1:5173}
   rabbitmq:
     build-jobs-queue: deployx.build.jobs
   routing:
