@@ -44,6 +44,7 @@ export default function Console({
     );
     const seen = new Set<number>();
     let pending: Line[] = [];
+    let closed = false;
     const flush = () => {
       if (!pending.length) return;
       const batch = pending;
@@ -52,12 +53,15 @@ export default function Console({
     };
     const timer = setInterval(flush, 100);
     const done = () => {
+      if (closed) return;
+      closed = true;
       flush();
       clearInterval(timer);
       stream.close();
       status("Complete");
     };
     function read(e: MessageEvent) {
+      if (closed) return;
       try {
         const data = JSON.parse(e.data);
         if (data.done) return done();
@@ -76,10 +80,15 @@ export default function Console({
     stream.addEventListener("log", read);
     stream.onmessage = read;
     stream.addEventListener("done", done);
-    stream.onopen = () => status("Streaming");
-    stream.onerror = () =>
+    stream.onopen = () => {
+      if (!closed) status("Streaming");
+    };
+    stream.onerror = () => {
+      if (closed) return;
       status(stream.readyState === 2 ? "Disconnected" : "Reconnecting");
+    };
     return () => {
+      closed = true;
       clearInterval(timer);
       stream.close();
     };
@@ -170,7 +179,16 @@ export default function Console({
       </div>
       <div className="foot">
         <span className="flex items-center gap-2">
-          <i className={"led " + (label === "Complete" ? "LIVE" : "ROUTING")} />
+          <i
+            className={
+              "led " +
+              (label === "Complete"
+                ? "LIVE"
+                : label === "Disconnected" || label === "Malformed event"
+                  ? "FAILED"
+                  : "ROUTING")
+            }
+          />
           {label}
         </span>
         {label === "Disconnected" && (

@@ -9,21 +9,35 @@ export type Input = {
   containerPort: number;
   healthCheckPath: string;
 };
-export type Project = Input & { id: string; subdomain: string };
+export type Project = Input & {
+  id: string;
+  subdomain: string;
+  deployxConfigJson?: string | null;
+  createdAt?: string;
+};
 export type Run = {
   id: string;
   projectId: string;
   status: string;
+  imageTag?: string;
+  activeHostPort?: number | null;
   createdAt: string;
   steps?: number[];
   failedAt?: number;
 };
 export type Route = {
+  projectId?: string;
+  projectName?: string;
+  subdomain?: string;
+  hostname?: string;
   active: boolean;
   url: string;
   activeHostPort: number | null;
+  upstream?: string | null;
+  healthCheckPath?: string;
+  routeId?: string;
   caddySynced: boolean;
-  syncError?: string;
+  syncError?: string | null;
 };
 export type Item = Project & { runs: Run[]; route?: Route; issue?: string };
 export type Line = { sequence: number; timestamp: string; line: string };
