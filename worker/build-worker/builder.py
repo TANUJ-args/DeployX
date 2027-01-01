@@ -14,7 +14,7 @@ from uuid import UUID, uuid4
 
 import docker
 import requests
-from docker.errors import DockerException, NotFound
+from docker.errors import DockerException, ImageNotFound, NotFound
 
 from caddy import RouteUpdateUncertain, route_payload, update_route
 from config import Config
@@ -38,16 +38,22 @@ class BuildJob:
     branch: str
     image_tag: str
     settings: dict = field(repr=False)
+    job_type: str = "BUILD_AND_DEPLOY"
 
     @classmethod
     def from_message(cls, body: bytes) -> "BuildJob":
         payload = json.loads(body.decode("utf-8"))
         if not isinstance(payload, dict):
             raise ValueError("expected a JSON object")
-        if payload.get("jobType", "BUILD_AND_DEPLOY") != "BUILD_AND_DEPLOY":
-            raise ValueError("jobType must be BUILD_AND_DEPLOY when supplied")
+        raw_job_type = payload.get("jobType", "BUILD_AND_DEPLOY")
+        job_type = "BUILD_AND_DEPLOY" if raw_job_type is None else raw_job_type
+        if job_type not in {"BUILD_AND_DEPLOY", "ROLLBACK"}:
+            raise ValueError("jobType must be BUILD_AND_DEPLOY or ROLLBACK when supplied")
 
-        for key in ("deploymentId", "projectId", "projectName", "repoUrl", "branch", "imageTag"):
+        required_keys = ("deploymentId", "projectId", "projectName", "imageTag")
+        if job_type == "BUILD_AND_DEPLOY":
+            required_keys = ("deploymentId", "projectId", "projectName", "repoUrl", "branch", "imageTag")
+        for key in required_keys:
             value = payload.get(key)
             if not isinstance(value, str) or not value.strip() or not value.isprintable():
                 raise ValueError(f"{key} must be a nonempty string without control characters")
@@ -62,17 +68,20 @@ class BuildJob:
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", payload["projectName"]):
             raise ValueError("projectName must use only letters, digits, dots, underscores or hyphens")
 
-        try:
-            repo = urlsplit(payload["repoUrl"])
-            valid_repo = (
-                repo.scheme in {"http", "https"} and repo.hostname and repo.path.strip("/")
-                and repo.username is None and not repo.query and not repo.fragment
-                and not any(char.isspace() for char in payload["repoUrl"])
-            )
-        except ValueError:
-            valid_repo = False
-        if not valid_repo:
-            raise ValueError("repoUrl must be an HTTP(S) repository URL without credentials, query or fragment")
+        repo_url = payload.get("repoUrl") or ""
+        branch = payload.get("branch") or ""
+        if job_type == "BUILD_AND_DEPLOY":
+            try:
+                repo = urlsplit(repo_url)
+                valid_repo = (
+                    repo.scheme in {"http", "https"} and repo.hostname and repo.path.strip("/")
+                    and repo.username is None and not repo.query and not repo.fragment
+                    and not any(char.isspace() for char in repo_url)
+                )
+            except ValueError:
+                valid_repo = False
+            if not valid_repo:
+                raise ValueError("repoUrl must be an HTTP(S) repository URL without credentials, query or fragment")
 
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./:-]*", payload["imageTag"]):
             raise ValueError("imageTag must be a Docker image reference")
@@ -81,10 +90,11 @@ class BuildJob:
             deployment_id=payload["deploymentId"],
             project_id=str(UUID(payload["projectId"])),
             project_name=payload["projectName"],
-            repo_url=payload["repoUrl"],
-            branch=payload["branch"],
+            repo_url=repo_url if isinstance(repo_url, str) else "",
+            branch=branch if isinstance(branch, str) else "",
             image_tag=payload["imageTag"],
             settings=payload,
+            job_type=job_type,
         )
 
 
@@ -220,6 +230,21 @@ def _remove_container(container, logs: JobLogs, *, force: bool = False, local_on
             logs.write(message)
 
 
+def _resolve_rollback_image(client, job: BuildJob, config: Config, logs: JobLogs) -> str:
+    try:
+        image = client.images.get(job.image_tag)
+    except ImageNotFound:
+        if not config.pull_missing_rollback_image:
+            raise RuntimeError(f"Rollback image '{job.image_tag}' was not found locally") from None
+        logs.write(f"Rollback image {job.image_tag} not found locally; pulling from registry")
+        try:
+            image = client.images.pull(job.image_tag)
+        except (DockerException, requests.RequestException) as exc:
+            raise RuntimeError(f"Failed to pull rollback image '{job.image_tag}': {exc}") from None
+    logs.write(f"Using rollback image {job.image_tag}")
+    return image.id
+
+
 def _deploy(
     client, job: BuildJob, settings: Settings, config: Config, logs: JobLogs,
     *, project_env: dict[str, str] | None = None,
@@ -233,9 +258,12 @@ def _deploy(
         raise ValueError("An existing routed project requires hostname or routing.subdomain")
 
     labels = {PROJECT_LABEL: job.project_id, DEPLOYMENT_LABEL: job.deployment_id}
-    logs.write("Building Docker image")
-    report_status(config.control_plane_url, job.deployment_id, config.internal_service_token, "BUILDING")
-    image = _build(client, settings, job.image_tag, labels, logs)
+    if job.job_type == "ROLLBACK":
+        image = _resolve_rollback_image(client, job, config, logs)
+    else:
+        logs.write("Building Docker image")
+        report_status(config.control_plane_url, job.deployment_id, config.internal_service_token, "BUILDING")
+        image = _build(client, settings, job.image_tag, labels, logs)
     port_key = f"{settings.port}/tcp"
     if hostname:
         labels = {**labels, HOSTNAME_LABEL: hostname}
@@ -325,6 +353,20 @@ def build_and_deploy(job: BuildJob, config: Config, logs: JobLogs) -> None:
         job.project_id, base_url=config.control_plane_url, token=config.internal_service_token,
     )
     logs.redact(project_env.values())
+    if job.job_type == "ROLLBACK":
+        logs.write(
+            f"Starting rollback deployment {job.deployment_id} for {job.project_name} "
+            f"using image {job.image_tag}"
+        )
+        settings = resolve_settings(None, job.settings, config.routing_domain, require_repo=False)
+        logs.redact(settings.secret_values)
+        client = docker.from_env()
+        try:
+            _deploy(client, job, settings, config, logs, project_env=project_env)
+        finally:
+            client.close()
+        return
+
     logs.write(f"Starting deployment {job.deployment_id} for {job.project_name}")
     temp_dir = config.work_dir / job.deployment_id
     temp_dir.mkdir(parents=True)

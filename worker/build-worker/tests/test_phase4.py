@@ -9,7 +9,9 @@ from unittest.mock import Mock, patch
 
 import requests
 
-from builder import _tail_startup
+from docker.errors import ImageNotFound, NotFound
+
+from builder import BuildJob, _tail_startup
 from config import Config
 from control_plane import fetch_project_env
 from job_logs import JobLogs
@@ -118,3 +120,166 @@ class ProjectEnvTests(unittest.TestCase):
         lines = [item["line"] for call in self.session.post.call_args_list
                  for item in call.kwargs["json"]["lines"]]
         self.assertEqual(lines, self.stdout.getvalue().splitlines())
+
+
+class RollbackTests(unittest.TestCase):
+    def setUp(self):
+        factory = self.enterContext(patch("requests.Session"))
+        self.session = factory.return_value.__enter__.return_value
+        self.response = self.session.get.return_value.__enter__.return_value
+        self.response.status_code = 200
+        self.response.json.return_value = {"API_KEY": "vault-secret", "MODE": "prod-vault"}
+        self.session.post.return_value.__enter__.return_value.status_code = 202
+        self.session.patch.return_value.__enter__.return_value.status_code = 200
+        self.stdout = self.enterContext(redirect_stdout(io.StringIO()))
+        self.config = Config(
+            "localhost", 5672, "user", "pass", "/", "jobs",
+            Path(self.enterContext(tempfile.TemporaryDirectory())),
+            control_plane_url="http://control/", internal_service_token="internal-token",
+        )
+        self.rollback_payload = {
+            "jobType": "ROLLBACK",
+            "deploymentId": "660e8400-e29b-41d4-a716-446655440000",
+            "projectId": "111e8400-e29b-41d4-a716-446655440000",
+            "projectName": "web",
+            "containerPort": 8080,
+            "imageTag": "deployx/web:previous",
+            "subdomain": "web",
+            "healthCheckPath": "/healthz",
+            "deployxYamlOverride": json.dumps({
+                "run": {"env": {"FROM_YAML": "yaml-val", "MODE": "yaml-mode"}},
+            }),
+        }
+
+    def test_from_message_accepts_rollback_without_repo_or_branch(self):
+        job = BuildJob.from_message(json.dumps(self.rollback_payload).encode())
+        self.assertEqual(job.job_type, "ROLLBACK")
+        self.assertEqual(job.image_tag, "deployx/web:previous")
+        self.assertEqual(job.repo_url, "")
+        self.assertEqual(job.branch, "")
+
+        default_payload = {
+            "jobType": None,
+            "deploymentId": "660e8400-e29b-41d4-a716-446655440000",
+            "projectId": "111e8400-e29b-41d4-a716-446655440000",
+            "projectName": "web",
+            "repoUrl": "https://example.test/web.git",
+            "branch": "main",
+            "imageTag": "deployx/web:next",
+        }
+        self.assertEqual(BuildJob.from_message(json.dumps(default_payload).encode()).job_type, "BUILD_AND_DEPLOY")
+
+        with self.assertRaisesRegex(ValueError, "jobType"):
+            BuildJob.from_message(json.dumps({**self.rollback_payload, "jobType": "UNKNOWN"}).encode())
+
+    def test_rollback_skips_clone_and_build_merges_env_and_reports_live(self):
+        body = json.dumps(self.rollback_payload).encode()
+        old = Mock()
+        candidate = Mock()
+        candidate.attrs = {"NetworkSettings": {"Ports": {"8080/tcp": [{"HostPort": "50011"}]}}}
+        with (
+            patch("builder._clone") as clone,
+            patch("builder._build") as build,
+            patch("builder._health_check") as probe,
+            patch("builder.docker.from_env") as docker,
+            patch("builder.update_route") as caddy_write,
+        ):
+            client = docker.return_value
+            client.images.get.return_value = Mock(id="sha256:prev")
+            client.containers.list.return_value = [old]
+            client.containers.get.side_effect = NotFound("absent")
+            client.containers.create.return_value = candidate
+            _process_job(Mock(), Mock(), 1, body, self.config)
+
+        clone.assert_not_called()
+        build.assert_not_called()
+        caddy_write.assert_not_called()
+        client.images.get.assert_called_once_with("deployx/web:previous")
+        client.images.pull.assert_not_called()
+        self.assertEqual(
+            client.containers.create.call_args.kwargs["environment"],
+            {"FROM_YAML": "yaml-val", "MODE": "prod-vault", "API_KEY": "vault-secret"},
+        )
+        probe.assert_called_once()
+        self.assertEqual(probe.call_args.args[1], "http://127.0.0.1:50011/healthz")
+        statuses = [call.kwargs["json"]["status"] for call in self.session.patch.call_args_list]
+        self.assertEqual(statuses, ["DEPLOYING", "HEALTH_CHECKING", "LIVE"])
+        live_payload = self.session.patch.call_args_list[-1].kwargs["json"]
+        self.assertEqual(live_payload, {"status": "LIVE", "assignedPort": 50011, "imageDigest": "sha256:prev"})
+        old.stop.assert_called_once()
+        old.remove.assert_called_once_with(force=False)
+        candidate.rename.assert_called_once_with("deployx-web")
+        self.assertNotIn("vault-secret", self.stdout.getvalue())
+
+    def test_rollback_pulls_missing_image_when_configured(self):
+        config = Config(
+            "localhost", 5672, "user", "pass", "/", "jobs",
+            Path(self.enterContext(tempfile.TemporaryDirectory())),
+            control_plane_url="http://control/", internal_service_token="internal-token",
+            pull_missing_rollback_image=True,
+        )
+        candidate = Mock()
+        candidate.attrs = {"NetworkSettings": {"Ports": {"8080/tcp": [{"HostPort": "50012"}]}}}
+        with (
+            patch("builder._clone") as clone,
+            patch("builder._build") as build,
+            patch("builder._health_check"),
+            patch("builder.docker.from_env") as docker,
+        ):
+            client = docker.return_value
+            client.images.get.side_effect = ImageNotFound("missing")
+            client.images.pull.return_value = Mock(id="sha256:pulled")
+            client.containers.list.return_value = []
+            client.containers.get.side_effect = NotFound("absent")
+            client.containers.create.return_value = candidate
+            _process_job(Mock(), Mock(), 1, json.dumps(self.rollback_payload).encode(), config)
+
+        clone.assert_not_called()
+        build.assert_not_called()
+        client.images.pull.assert_called_once_with("deployx/web:previous")
+        self.assertEqual(self.session.patch.call_args_list[-1].kwargs["json"]["status"], "LIVE")
+
+    def test_rollback_missing_image_reports_redacted_failed_and_keeps_old_container(self):
+        old = Mock()
+        with (
+            patch("builder._clone") as clone,
+            patch("builder._build") as build,
+            patch("builder.docker.from_env") as docker,
+        ):
+            client = docker.return_value
+            client.images.get.side_effect = ImageNotFound("missing vault-secret")
+            client.containers.list.return_value = [old]
+            client.containers.get.side_effect = NotFound("absent")
+            _process_job(Mock(), Mock(), 1, json.dumps(self.rollback_payload).encode(), self.config)
+
+        clone.assert_not_called()
+        build.assert_not_called()
+        client.images.pull.assert_not_called()
+        old.stop.assert_not_called()
+        payload = self.session.patch.call_args_list[-1].kwargs["json"]
+        self.assertEqual(payload["status"], "FAILED")
+        self.assertIn("deployx/web:previous", payload["errorMessage"])
+        self.assertIn("not found locally", payload["errorMessage"])
+        self.assertNotIn("vault-secret", payload["errorMessage"] + self.stdout.getvalue())
+
+    def test_rollback_health_failure_reports_redacted_failed_and_keeps_old_container(self):
+        old = Mock()
+        candidate = Mock()
+        candidate.attrs = {"NetworkSettings": {"Ports": {"8080/tcp": [{"HostPort": "50013"}]}}}
+        with (
+            patch("builder._health_check", side_effect=RuntimeError("unhealthy vault-secret")),
+            patch("builder.docker.from_env") as docker,
+        ):
+            client = docker.return_value
+            client.images.get.return_value = Mock(id="sha256:prev")
+            client.containers.list.return_value = [old]
+            client.containers.get.side_effect = NotFound("absent")
+            client.containers.create.return_value = candidate
+            _process_job(Mock(), Mock(), 1, json.dumps(self.rollback_payload).encode(), self.config)
+
+        old.stop.assert_not_called()
+        candidate.remove.assert_called_once_with(force=True)
+        payload = self.session.patch.call_args_list[-1].kwargs["json"]
+        self.assertEqual(payload["status"], "FAILED")
+        self.assertIn("unhealthy [redacted]", payload["errorMessage"])
+        self.assertNotIn("vault-secret", payload["errorMessage"] + self.stdout.getvalue())

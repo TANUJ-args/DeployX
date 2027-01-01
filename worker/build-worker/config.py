@@ -24,6 +24,7 @@ class Config:
     docker_network: str = "deployx-net"
     healthcheck_host: str = "127.0.0.1"
     startup_log_seconds: int = 0
+    pull_missing_rollback_image: bool = False
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -58,4 +59,5 @@ class Config:
             docker_network=os.getenv("DEPLOYX_DOCKER_NETWORK", "deployx-net"),
             healthcheck_host=os.getenv("HEALTHCHECK_HOST", "127.0.0.1"),
             startup_log_seconds=startup_log_seconds,
+            pull_missing_rollback_image=os.getenv("ROLLBACK_PULL_IMAGE", "").strip().lower() in {"1", "true", "yes"},
         )
