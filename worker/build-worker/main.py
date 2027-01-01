@@ -28,12 +28,13 @@ def _process_job(connection, channel, delivery_tag, body, config):
     else:
         failure_message = None
         with JobLogs(config.control_plane_url, job.deployment_id, config.internal_service_token) as logs:
-            logs.write(f"Starting deployment {job.deployment_id} for {job.project_name}")
             try:
                 build_and_deploy(job, config, logs)
             except Exception as exc:
-                failure_message = logs.redact_text(str(exc))
-                logs.write(f"Deployment {job.deployment_id} for {job.project_name} failed: {exc}")
+                detail = logs.redact_text(str(exc))
+                summary = " ".join(detail.split()) or type(exc).__name__
+                failure_message = logs.redact_text(summary)[:500]
+                logs.write(f"Deployment {job.deployment_id} for {job.project_name} failed: {failure_message}")
         if failure_message is not None:
             report_status(
                 config.control_plane_url,
