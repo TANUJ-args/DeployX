@@ -46,6 +46,12 @@ public class DeploymentController {
         return ResponseEntity.status(HttpStatus.ACCEPTED).body(created);
     }
 
+    @PostMapping("/{deploymentId}/rollback")
+    public ResponseEntity<DeploymentResponse> rollbackDeployment(@PathVariable UUID deploymentId) {
+        DeploymentResponse queued = deploymentService.rollbackDeployment(deploymentId);
+        return ResponseEntity.status(HttpStatus.ACCEPTED).body(queued);
+    }
+
     @PostMapping("/{id}/logs")
     public ResponseEntity<LogIngestResponse> ingestLogs(
             @PathVariable UUID id,
