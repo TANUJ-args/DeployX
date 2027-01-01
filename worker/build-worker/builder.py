@@ -18,8 +18,8 @@ from docker.errors import DockerException, NotFound
 
 from caddy import RouteUpdateUncertain, route_payload, update_route
 from config import Config
-from control_plane import report_status
-from job_logs import JobLogs
+from control_plane import fetch_project_env, report_status
+from job_logs import MAX_LINE_LENGTH, JobLogs
 from manifest import Settings, resolve_settings
 
 logger = logging.getLogger(__name__)
@@ -189,8 +189,18 @@ def _tail_startup(container, seconds: int, logs: JobLogs) -> None:
     # Docker stops following automatically at the server-side deadline.
     try:
         stream = container.logs(stream=True, follow=True, tail=100, until=int(time.time()) + seconds + 1)
+        # Docker can split a secret across frames. Redact only complete lines.
+        pending = bytearray()
         for chunk in stream:
-            logs.write(chunk.decode("utf-8", errors="replace"))
+            for part in chunk.splitlines(keepends=True):
+                if len(pending) <= MAX_LINE_LENGTH:
+                    pending.extend(part[:MAX_LINE_LENGTH + 1])
+                if part.endswith((b"\n", b"\r")):
+                    logs.write(pending.decode("utf-8", errors="replace")
+                               if len(pending) <= MAX_LINE_LENGTH else "[oversized startup line omitted]")
+                    pending.clear()
+        if pending and len(pending) <= MAX_LINE_LENGTH:
+            logs.write(pending.decode("utf-8", errors="replace"))
     except (DockerException, requests.RequestException) as exc:
         logs.write(f"Container log tail unavailable ({type(exc).__name__})")
 
@@ -205,12 +215,15 @@ def _remove_container(container, logs: JobLogs, *, force: bool = False, local_on
     except (DockerException, requests.RequestException) as exc:
         message = f"Container cleanup failed for {container.name} ({type(exc).__name__})"
         if local_only:
-            logger.warning("%s", message)
+            logger.warning("%s", logs.redact_text(message))
         else:
             logs.write(message)
 
 
-def _deploy(client, job: BuildJob, settings: Settings, config: Config, logs: JobLogs) -> None:
+def _deploy(
+    client, job: BuildJob, settings: Settings, config: Config, logs: JobLogs,
+    *, project_env: dict[str, str] | None = None,
+) -> None:
     name = f"deployx-{job.project_name}"
     hostname = settings.hostname
     previous = _previous_containers(client, name, job.project_id)
@@ -229,7 +242,7 @@ def _deploy(client, job: BuildJob, settings: Settings, config: Config, logs: Job
     network = {"network": config.docker_network} if hostname else {}
     candidate = client.containers.create(
         image, detach=True, name=f"{name}-{uuid4().hex[:12]}", ports={port_key: None},
-        environment=settings.env, labels=labels, **network,
+        environment=settings.env | (project_env or {}), labels=labels, **network,
     )
     keep_candidate = False
     try:
@@ -294,12 +307,12 @@ def _deploy(client, job: BuildJob, settings: Settings, config: Config, logs: Job
         except (DockerException, requests.RequestException):
             message = f"Candidate remains active as {candidate.name}. Its project label is available for cleanup."
             if live_reported:
-                logger.warning("%s", message)
+                logger.warning("%s", logs.redact_text(message))
             else:
                 logs.write(message)
         live_message = f"[LIVE] {job.project_name} is running at http://localhost:{port}"
         if live_reported:
-            logger.info("%s", live_message)
+            logger.info("%s", logs.redact_text(live_message))
         else:
             logs.write(live_message)
     finally:
@@ -308,6 +321,11 @@ def _deploy(client, job: BuildJob, settings: Settings, config: Config, logs: Job
 
 
 def build_and_deploy(job: BuildJob, config: Config, logs: JobLogs) -> None:
+    project_env = fetch_project_env(
+        job.project_id, base_url=config.control_plane_url, token=config.internal_service_token,
+    )
+    logs.redact(project_env.values())
+    logs.write(f"Starting deployment {job.deployment_id} for {job.project_name}")
     temp_dir = config.work_dir / job.deployment_id
     temp_dir.mkdir(parents=True)
     try:
@@ -318,7 +336,7 @@ def build_and_deploy(job: BuildJob, config: Config, logs: JobLogs) -> None:
         logs.redact(settings.secret_values)
         client = docker.from_env()
         try:
-            _deploy(client, job, settings, config, logs)
+            _deploy(client, job, settings, config, logs, project_env=project_env)
         finally:
             client.close()
     finally:

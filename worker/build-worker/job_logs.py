@@ -44,8 +44,13 @@ class JobLogs:
             logger.warning("%s deployment log lines exceeded the HTTP backlog. See stdout.", self._dropped)
 
     def redact(self, values):
-        lines = {line for value in values for line in value.splitlines() if line}
-        self._secrets = tuple(sorted(set(self._secrets) | lines, key=len, reverse=True))
+        # Mask whole values in errors and individual lines in streamed output.
+        secrets = set(self._secrets)
+        for value in values:
+            if value:
+                secrets.add(value)
+                secrets.update(line for line in value.splitlines() if line)
+        self._secrets = tuple(sorted(secrets, key=len, reverse=True))
 
     def redact_text(self, text: str) -> str:
         for secret in self._secrets:

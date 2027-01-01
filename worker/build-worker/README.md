@@ -77,6 +77,7 @@ Settings apply in this order, from lowest to highest priority.
 2. The repository manifest supplies project defaults.
 3. The job's `deployxYamlOverride` supplies the Control Plane's serialized JSON override. The worker accepts its flat `containerPort`, `healthCheckPath`, and `env` fields, as well as the nested manifest sections.
 4. Explicit job fields supply the final values. Nested `build`, `run`, `healthcheck`, and `routing` fields override the corresponding override fields in their section. The top-level `containerPort`, `healthCheckPath`, `envVars`, and `hostname` or `subdomain` take priority over corresponding nested values. Environment keys merge individually. A full `hostname` takes priority over a subdomain.
+5. With `CONTROL_PLANE_URL` configured, the worker requests `GET /internal/projects/{id}/env` using `X-Internal-Token` before logging the job. The returned string map overrides matching keys for the running container only. HTTP 404 leaves defaults in place. Other errors stop deployment before cloning to avoid launching with missing secrets.
 
 A Phase 1 job can still use the same seven JSON fields and a root Dockerfile. Its app must now respond on the default health path or supply an explicit path and status.
 
