@@ -32,6 +32,9 @@ public class Deployment {
     @Column(name = "active_host_port")
     private Integer activeHostPort;
 
+    @Column(name = "error_message", columnDefinition = "TEXT")
+    private String errorMessage;
+
     @Column(name = "created_at", nullable = false, updatable = false)
     private OffsetDateTime createdAt;
 
@@ -81,6 +84,14 @@ public class Deployment {
 
     public void setActiveHostPort(Integer activeHostPort) {
         this.activeHostPort = activeHostPort;
+    }
+
+    public String getErrorMessage() {
+        return errorMessage;
+    }
+
+    public void setErrorMessage(String errorMessage) {
+        this.errorMessage = errorMessage;
     }
 
     public OffsetDateTime getCreatedAt() {

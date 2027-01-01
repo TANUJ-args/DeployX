@@ -10,6 +10,7 @@ public record DeploymentResponse(
         String status,
         String imageTag,
         Integer activeHostPort,
+        String errorMessage,
         OffsetDateTime createdAt
 ) {
     public static DeploymentResponse from(Deployment deployment) {
@@ -19,6 +20,7 @@ public record DeploymentResponse(
                 deployment.getStatus(),
                 deployment.getImageTag(),
                 deployment.getActiveHostPort(),
+                deployment.getErrorMessage(),
                 deployment.getCreatedAt()
         );
     }

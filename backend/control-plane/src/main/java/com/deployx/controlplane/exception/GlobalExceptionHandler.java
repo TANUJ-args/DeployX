@@ -37,6 +37,22 @@ public class GlobalExceptionHandler {
         return build(HttpStatus.BAD_REQUEST, ex.getMessage(), null);
     }
 
+    @ExceptionHandler(IllegalArgumentException.class)
+    public ResponseEntity<ApiErrorResponse> handleIllegalArgument(IllegalArgumentException ex) {
+        return build(HttpStatus.BAD_REQUEST, ex.getMessage(), null);
+    }
+
+    @ExceptionHandler(InvalidDeploymentStateException.class)
+    public ResponseEntity<ApiErrorResponse> handleInvalidState(InvalidDeploymentStateException ex) {
+        return build(HttpStatus.CONFLICT, ex.getMessage(), null);
+    }
+
+    @ExceptionHandler(SecretsCryptoException.class)
+    public ResponseEntity<ApiErrorResponse> handleSecretsError(SecretsCryptoException ex) {
+        log.error("Secrets encryption/decryption failure", ex);
+        return build(HttpStatus.INTERNAL_SERVER_ERROR, "Failed to process encrypted project secret", null);
+    }
+
     @ExceptionHandler(CaddyIntegrationException.class)
     public ResponseEntity<ApiErrorResponse> handleCaddyError(CaddyIntegrationException ex) {
         log.error("Caddy Admin API error", ex);

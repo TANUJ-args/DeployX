@@ -14,6 +14,7 @@ import com.deployx.controlplane.dto.DeploymentResponse;
 import com.deployx.controlplane.dto.DeploymentStatusUpdateRequest;
 import com.deployx.controlplane.entity.Deployment;
 import com.deployx.controlplane.entity.Project;
+import com.deployx.controlplane.exception.InvalidDeploymentStateException;
 import com.deployx.controlplane.exception.ResourceNotFoundException;
 import com.deployx.controlplane.repository.DeploymentRepository;
 import com.deployx.controlplane.repository.ProjectRepository;
@@ -78,6 +79,7 @@ class DeploymentServiceTest {
         verify(buildJobPublisher).publish(captor.capture());
 
         BuildJobMessage published = captor.getValue();
+        assertThat(published.jobType()).isNull();
         assertThat(published.deploymentId()).isEqualTo(response.id().toString());
         assertThat(published.projectId()).isEqualTo(projectId.toString());
         assertThat(published.projectName()).isEqualTo("my-portfolio");
@@ -166,6 +168,77 @@ class DeploymentServiceTest {
         when(projectRepository.existsById(missingProjectId)).thenReturn(false);
 
         assertThatThrownBy(() -> deploymentService.listProjectDeployments(missingProjectId))
+                .isInstanceOf(ResourceNotFoundException.class);
+    }
+
+    @Test
+    void updateStatusFailedPersistsErrorMessageAndLiveClearsIt() {
+        UUID projectId = UUID.randomUUID();
+        UUID deploymentId = UUID.randomUUID();
+        Project project = new Project(projectId, "my-app", "https://github.com/u/r.git", "main", 3000);
+        Deployment deployment = new Deployment(deploymentId, project, "BUILDING", "deployx/my-app:12345678");
+
+        when(deploymentRepository.findById(deploymentId)).thenReturn(Optional.of(deployment));
+        when(deploymentRepository.saveAndFlush(deployment)).thenReturn(deployment);
+
+        DeploymentResponse failed = deploymentService.updateStatus(
+                deploymentId,
+                new DeploymentStatusUpdateRequest("FAILED", null, null, "Docker build failed at step 3")
+        );
+        assertThat(failed.status()).isEqualTo("FAILED");
+        assertThat(failed.errorMessage()).isEqualTo("Docker build failed at step 3");
+        verify(deploymentLogService).notifyComplete(deploymentId);
+
+        DeploymentResponse recovered = deploymentService.updateStatus(
+                deploymentId,
+                new DeploymentStatusUpdateRequest("LIVE", 54322, null, null)
+        );
+        assertThat(recovered.status()).isEqualTo("LIVE");
+        assertThat(recovered.errorMessage()).isNull();
+        assertThat(recovered.activeHostPort()).isEqualTo(54322);
+    }
+
+    @Test
+    void rollbackDeploymentQueuesRollbackJobReusingTargetImageTag() {
+        UUID projectId = UUID.randomUUID();
+        UUID targetId = UUID.randomUUID();
+        Project project = new Project(projectId, "my-app", "https://github.com/u/r.git", "main", 3000);
+        Deployment target = new Deployment(targetId, project, "LIVE", "deployx/my-app:aaaa1111");
+        target.setActiveHostPort(54321);
+
+        when(deploymentRepository.findById(targetId)).thenReturn(Optional.of(target));
+        when(deploymentRepository.saveAndFlush(any(Deployment.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        DeploymentResponse response = deploymentService.rollbackDeployment(targetId);
+
+        assertThat(response.id()).isNotEqualTo(targetId);
+        assertThat(response.projectId()).isEqualTo(projectId);
+        assertThat(response.status()).isEqualTo("QUEUED");
+        assertThat(response.imageTag()).isEqualTo("deployx/my-app:aaaa1111");
+
+        ArgumentCaptor<BuildJobMessage> captor = ArgumentCaptor.forClass(BuildJobMessage.class);
+        verify(buildJobPublisher).publish(captor.capture());
+        BuildJobMessage published = captor.getValue();
+        assertThat(published.jobType()).isEqualTo("ROLLBACK");
+        assertThat(published.deploymentId()).isEqualTo(response.id().toString());
+        assertThat(published.imageTag()).isEqualTo("deployx/my-app:aaaa1111");
+    }
+
+    @Test
+    void rollbackDeploymentRejectsIneligibleOrMissingDeployment() {
+        UUID failedId = UUID.randomUUID();
+        Project project = new Project(UUID.randomUUID(), "my-app", "https://github.com/u/r.git", "main", 3000);
+        Deployment failed = new Deployment(failedId, project, "FAILED", "deployx/my-app:bbbb2222");
+        when(deploymentRepository.findById(failedId)).thenReturn(Optional.of(failed));
+
+        assertThatThrownBy(() -> deploymentService.rollbackDeployment(failedId))
+                .isInstanceOf(InvalidDeploymentStateException.class);
+        verifyNoInteractions(buildJobPublisher);
+
+        UUID missingId = UUID.randomUUID();
+        when(deploymentRepository.findById(missingId)).thenReturn(Optional.empty());
+        assertThatThrownBy(() -> deploymentService.rollbackDeployment(missingId))
                 .isInstanceOf(ResourceNotFoundException.class);
     }
 
