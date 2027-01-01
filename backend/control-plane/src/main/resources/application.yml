@@ -35,7 +35,10 @@ management:
 deployx:
   app:
     name: DeployX
-    version: 0.3.0
+    version: 0.4.0
+  secrets:
+    key: ${DEPLOYX_SECRETS_KEY:}
+    allow-dev-fallback: ${DEPLOYX_SECRETS_ALLOW_DEV_FALLBACK:true}
   cors:
     allowed-origins: ${DEPLOYX_CORS_ORIGINS:http://localhost:5173,http://127.0.0.1:5173}
   rabbitmq:

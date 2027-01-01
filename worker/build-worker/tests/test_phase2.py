@@ -304,6 +304,7 @@ class ControlPlaneAlignmentTests(unittest.TestCase):
         client.containers.create.return_value = candidate
         candidate.attrs = {"NetworkSettings": {"Ports": {"8080/tcp": [{"HostPort": "49152"}]}}}
         logs = actions.logs
+        logs.redact_text.side_effect = JobLogs("", self.job.deployment_id, config.internal_service_token).redact_text
 
         with (
             patch("builder._build", return_value="sha256:img"),
@@ -349,6 +350,7 @@ class ControlPlaneAlignmentTests(unittest.TestCase):
         client.containers.create.return_value = candidate
         candidate.attrs = {"NetworkSettings": {"Ports": {"8080/tcp": [{"HostPort": "49152"}]}}}
         logs = actions.logs
+        logs.redact_text.side_effect = JobLogs("", self.job.deployment_id, config.internal_service_token).redact_text
 
         with (
             patch("builder._build", return_value="sha256:img"),

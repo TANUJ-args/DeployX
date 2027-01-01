@@ -1,10 +1,48 @@
 import logging
+import os
+import re
 
 import requests
 
 from caddy import RouteUpdateUncertain
 
 logger = logging.getLogger(__name__)
+
+
+def fetch_project_env(
+    project_id: str, *, base_url: str | None = None, token: str | None = None,
+) -> dict[str, str]:
+    if base_url is None:
+        base_url = os.getenv("CONTROL_PLANE_URL", "")
+    if not base_url:
+        return {}
+    if token is None:
+        token = os.getenv("INTERNAL_SERVICE_TOKEN", "")
+    url = f"{base_url.rstrip('/')}/internal/projects/{project_id}/env"
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            with session.get(
+                url, headers={"X-Internal-Token": token.strip()},
+                timeout=(2, 10), allow_redirects=False,
+            ) as response:
+                if response.status_code == 404:
+                    return {}
+                if response.status_code != 200:
+                    raise RuntimeError(f"Project environment request failed (HTTP {response.status_code})")
+                env = response.json()
+    except (ValueError, RecursionError):
+        raise RuntimeError("Invalid project environment response") from None
+    except requests.RequestException:
+        raise RuntimeError("Could not reach the Control Plane for project environment") from None
+
+    if not isinstance(env, dict) or any(
+        not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)
+        or not isinstance(value, str) or "\0" in value
+        for key, value in env.items()
+    ):
+        raise RuntimeError("Invalid project environment response")
+    return env
 
 
 def report_status(

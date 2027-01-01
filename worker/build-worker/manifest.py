@@ -94,9 +94,16 @@ def _api_override(job: dict) -> dict:
     return _mapping(raw, "deployxYamlOverride")
 
 
-def resolve_settings(root: Path, job: dict, routing_domain: str) -> Settings:
-    root = root.resolve()
-    manifest = read_manifest(root, job.get("deployxConfigPath"))
+def resolve_settings(
+    root: Path | None, job: dict, routing_domain: str, *, require_repo: bool = True,
+) -> Settings:
+    if require_repo:
+        if root is None:
+            raise ValueError("Repository root is required for build jobs")
+        root = root.resolve()
+        manifest = read_manifest(root, job.get("deployxConfigPath"))
+    else:
+        manifest = {}
     override = _api_override(job)
     override_sections = {key: _mapping(override.get(key, {}), key).copy()
                          for key in ("build", "run", "healthcheck", "routing")}
@@ -109,10 +116,15 @@ def resolve_settings(root: Path, job: dict, routing_domain: str) -> Settings:
         for key, values in override_sections.items()
     }
     build, run, health, routing = (sections[key] for key in ("build", "run", "healthcheck", "routing"))
-    context = _inside(root, build.get("context", "."), "build.context")
-    dockerfile = _inside(context, build.get("dockerfile", "Dockerfile"), "build.dockerfile")
-    if not context.is_dir() or not dockerfile.is_file():
-        raise ValueError("Build context or Dockerfile does not exist")
+    if require_repo:
+        context = _inside(root, build.get("context", "."), "build.context")
+        dockerfile = _inside(context, build.get("dockerfile", "Dockerfile"), "build.dockerfile")
+        if not context.is_dir() or not dockerfile.is_file():
+            raise ValueError("Build context or Dockerfile does not exist")
+        dockerfile_rel = dockerfile.relative_to(context).as_posix()
+    else:
+        context = Path(".")
+        dockerfile_rel = "Dockerfile"
 
     port = job.get("containerPort", run.get("port", 8080))
     if type(port) is not int or not 1 <= port <= 65535:
@@ -140,5 +152,5 @@ def resolve_settings(root: Path, job: dict, routing_domain: str) -> Settings:
         if "." in subdomain or not routing_domain:
             raise ValueError("routing.subdomain requires one label and DEPLOYX_BASE_DOMAIN")
         hostname = _dns(f"{subdomain}.{routing_domain}", "routing hostname")
-    return Settings(context, dockerfile.relative_to(context).as_posix(), port, env, path, status, hostname,
+    return Settings(context, dockerfile_rel, port, env, path, status, hostname,
                     tuple(job_env.values()))
